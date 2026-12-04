@@ -36,9 +36,12 @@ Requests to `gemini.google.com` authenticate via standard Google first-party coo
 
 ### Browser Cookie Storage Details
 Implemented in [auth/browser.rs](crates/bard-core/src/auth/browser.rs). All SQLite databases (plus `-wal`, `-shm`, `-journal` sidecars) are copied into a temporary directory before opening read-only so running browsers are never locked:
-- **Firefox**: `~/.config/mozilla/firefox/*/cookies.sqlite` (newer XDG layout on Linux/Fedora) and `~/.mozilla/firefox/*/cookies.sqlite`. Table `moz_cookies`, stored in plaintext.
+- **Firefox**: `~/.config/mozilla/firefox/*/cookies.sqlite` (newer XDG layout on Linux/Fedora), `~/.mozilla/firefox/*/cookies.sqlite`, Flatpak/Snap, and macOS profile roots. Table `moz_cookies`, stored in plaintext. All profiles are scanned newest-first.
+- **Chrome / Brave / Chromium**: Native, Flatpak, Snap, and macOS profile roots across all profile subdirectories (`Default`, `Profile 1`, ..., checking both `Cookies` and `Network/Cookies`). Supports:
+  - `v10` (Linux `"peanuts"`, 1 PBKDF2-HMAC-SHA1 iteration; macOS Keychain, 1003 iterations)
+  - `v11` (Linux GNOME Keyring / Secret Service via `secret-tool` and KDE Wallet via `kwallet-query`, 1 PBKDF2-HMAC-SHA1 iteration, AES-128-CBC with IV = 16 spaces)
+  - Chromium >= 130 32-byte `SHA256(host_key)` plaintext prefix stripping.
 - **Orca embedded browser**: `~/.config/orca/Partitions/orca-browser/Cookies`. Chromium SQLite schema (`cookies` table), stored in plaintext `value` column.
-- **Chrome / Brave / Chromium**: Native and Flatpak paths under `~/.config/` and `~/.var/app/`. On Linux, `v10`-prefixed `encrypted_value` blobs use AES-128-CBC with IV `b"                "` (16 spaces) and key `PBKDF2-HMAC-SHA1("peanuts", "saltysalt", 1 iteration, 16 bytes)`. Newer Chromium versions prepend a 32-byte SHA-256 domain hash to the decrypted plaintext.
 
 ---
 
