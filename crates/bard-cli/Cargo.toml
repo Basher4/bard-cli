@@ -1,0 +1,19 @@
+[package]
+name = "bard-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bard-cli"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bard-core = { path = "../bard-core" }
+bard-ui = { path = "../bard-ui" }
+chrono.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+futures-util.workspace = true
+tokio.workspace = true
+toml.workspace = true

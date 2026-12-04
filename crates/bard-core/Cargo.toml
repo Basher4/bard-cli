@@ -1,0 +1,27 @@
+[package]
+name = "bard-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes = "0.8"
+bytes.workspace = true
+cbc = "0.1"
+chrono.workspace = true
+dirs.workspace = true
+futures-util.workspace = true
+hmac = "0.12"
+mime_guess = "2"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "multipart", "gzip", "brotli", "deflate", "http2"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+sha1 = "0.10"
+tempfile = "3"
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+url = "2"
