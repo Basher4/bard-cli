@@ -4,12 +4,14 @@ pub mod upload;
 use crate::auth::Credentials;
 use crate::error::{BardError, Result};
 use regex::Regex;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, USER_AGENT};
 use serde_json::Value;
-use std::net::{IpAddr, Ipv4Addr};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 pub const GEMINI_BASE: &str = "https://gemini.google.com";
 pub const BATCHEXECUTE_URL: &str = "https://gemini.google.com/_/BardChatUi/data/batchexecute";
@@ -35,10 +37,114 @@ pub struct SessionTokens {
     pub user_id: Option<String>,
 }
 
+static DNS_CACHE: OnceLock<RwLock<HashMap<String, (Instant, Vec<SocketAddr>)>>> = OnceLock::new();
+
+fn dns_cache() -> &'static RwLock<HashMap<String, (Instant, Vec<SocketAddr>)>> {
+    DNS_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn clear_dns_cache() {
+    if let Ok(mut map) = dns_cache().write() {
+        map.clear();
+    }
+}
+
+/// Parallel Happy-Eyeballs DNS resolver that races TCP handshakes across all
+/// resolved IPv4 addresses and pins the fastest healthy edge IP.
+///
+/// Prevents 3-12s (or multi-minute) stalls when Google returns a dead or
+/// blackholed edge IP first in `getaddrinfo()`.
+struct FastestIpResolver;
+
+impl Resolve for FastestIpResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            // Fast path: 5-minute cache of proven-healthy IP order
+            if let Ok(map) = dns_cache().read() {
+                if let Some((at, addrs)) = map.get(&host) {
+                    if at.elapsed() < Duration::from_secs(300) && !addrs.is_empty() {
+                        let out: Addrs = Box::new(addrs.clone().into_iter());
+                        return Ok(out);
+                    }
+                }
+            }
+
+            let raw: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 443))
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?
+                .collect();
+
+            // Prefer IPv4 addresses (deduplicated); fall back to all addresses if IPv6-only
+            let mut v4: Vec<SocketAddr> = Vec::new();
+            for addr in &raw {
+                if addr.is_ipv4() && !v4.contains(addr) {
+                    v4.push(*addr);
+                }
+            }
+            let candidates = if v4.is_empty() { raw } else { v4 };
+
+            let sorted = if candidates.len() > 1 {
+                race_fastest_ip(candidates).await
+            } else {
+                candidates
+            };
+
+            if !sorted.is_empty() {
+                if let Ok(mut map) = dns_cache().write() {
+                    map.insert(host, (Instant::now(), sorted.clone()));
+                }
+            }
+
+            let out: Addrs = Box::new(sorted.into_iter());
+            Ok(out)
+        })
+    }
+}
+
+async fn race_fastest_ip(candidates: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut set = tokio::task::JoinSet::new();
+    for addr in &candidates {
+        let a = *addr;
+        set.spawn(async move {
+            tokio::time::timeout(Duration::from_millis(1500), tokio::net::TcpStream::connect(a))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .map(|_| a)
+        });
+    }
+
+    let mut winner = None;
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(addr)) = res {
+            winner = Some(addr);
+            set.abort_all();
+            break;
+        }
+    }
+
+    let Some(best) = winner else {
+        return candidates;
+    };
+
+    let mut ordered = Vec::with_capacity(candidates.len());
+    ordered.push(best);
+    for a in candidates {
+        if a != best {
+            ordered.push(a);
+        }
+    }
+    ordered
+}
+
 pub fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
+    let resolver = Arc::new(FastestIpResolver);
     let builder = reqwest::Client::builder()
         .http1_only()
+        .dns_resolver(resolver.clone())
         .pool_max_idle_per_host(4)
+        .pool_idle_timeout(Some(Duration::from_secs(20)))
         .tcp_keepalive(Some(Duration::from_secs(20)))
         .connect_timeout(Duration::from_secs(3))
         .read_timeout(Duration::from_secs(timeout_secs))
@@ -49,7 +155,9 @@ pub fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
         Ok(c) => Ok(c),
         Err(_) => Ok(reqwest::Client::builder()
             .http1_only()
+            .dns_resolver(resolver)
             .pool_max_idle_per_host(4)
+            .pool_idle_timeout(Some(Duration::from_secs(20)))
             .tcp_keepalive(Some(Duration::from_secs(20)))
             .connect_timeout(Duration::from_secs(3))
             .read_timeout(Duration::from_secs(timeout_secs))
@@ -58,7 +166,8 @@ pub fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
     }
 }
 
-/// Retry an HTTP request closure on transient connection/send errors before response headers arrive.
+/// Retry an HTTP request closure ONLY on fast connect errors (never retrying
+/// long read timeouts on non-idempotent streaming requests).
 pub async fn send_with_retry<F, Fut>(mut make_req: F) -> Result<reqwest::Response>
 where
     F: FnMut() -> Fut,
@@ -69,8 +178,9 @@ where
         attempt += 1;
         match make_req().await {
             Ok(resp) => return Ok(resp),
-            Err(err) if attempt < 4 && (err.is_connect() || err.is_request() || err.is_timeout()) => {
-                tokio::time::sleep(Duration::from_millis(150 * attempt as u64)).await;
+            Err(err) if attempt < 3 && err.is_connect() => {
+                clear_dns_cache();
+                tokio::time::sleep(Duration::from_millis(100 * attempt as u64)).await;
             }
             Err(err) => return Err(BardError::Http(err)),
         }
@@ -81,7 +191,7 @@ pub fn base_headers(creds: &Credentials) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
     headers.insert(
         COOKIE,
-        HeaderValue::from_str(&creds.cookie_header())
+        HeaderValue::from_str(&creds.gemini_cookie_header())
             .map_err(|e| BardError::Protocol(format!("invalid cookie header: {e}")))?,
     );
     headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_UA));

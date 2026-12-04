@@ -58,7 +58,17 @@ impl Presenter for TerminalPresenter {
 
     fn on_status(&mut self, message: &str) {
         let mut err = io::stderr();
-        let _ = write!(err, "\r\x1b[2K{DIM}⠋ {message}{RESET}");
+        const SPINNER_CHARS: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+        let has_spinner = message
+            .chars()
+            .next()
+            .map(|c| SPINNER_CHARS.contains(&c))
+            .unwrap_or(false);
+        if has_spinner {
+            let _ = write!(err, "\r\x1b[2K{DIM}{message}{RESET}");
+        } else {
+            let _ = write!(err, "\r\x1b[2K{DIM}⠋ {message}{RESET}");
+        }
         let _ = err.flush();
         self.waiting_shown = true;
     }

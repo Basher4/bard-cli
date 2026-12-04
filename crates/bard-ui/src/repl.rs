@@ -9,6 +9,7 @@ use futures_util::StreamExt;
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
@@ -227,10 +228,33 @@ impl ReplFrontend {
             temporary: self.temporary,
         };
 
-        let stream_res = self
-            .client
-            .send_message(req, Some(self.resolved_model_label.clone()))
-            .await;
+        let started = Instant::now();
+        let mut tick_idx: usize = 0;
+        let mut tick = tokio::time::interval(Duration::from_millis(120));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let model_lbl = self.resolved_model_label.clone();
+
+        let stream_res = {
+            let send_fut = self
+                .client
+                .send_message(req, Some(self.resolved_model_label.clone()));
+            tokio::pin!(send_fut);
+
+            loop {
+                tokio::select! {
+                    res = &mut send_fut => break res,
+                    _ = tick.tick() => {
+                        tick_idx = tick_idx.wrapping_add(1);
+                        self.presenter.on_status(&format_waiting_status(&model_lbl, "Thinking", started, tick_idx));
+                    }
+                    _ = tokio::signal::ctrl_c() => {
+                        self.presenter.on_info("Cancelled.");
+                        println!();
+                        return;
+                    }
+                }
+            }
+        };
 
         let mut stream = match stream_res {
             Ok(s) => s,
@@ -241,18 +265,42 @@ impl ReplFrontend {
         };
 
         let mut final_result: Option<TurnResult> = None;
-        while let Some(item) = stream.next().await {
+        let mut received_visible_output = false;
+        let mut phase = "Thinking";
+        loop {
+            let next_item = tokio::select! {
+                item = stream.next() => item,
+                _ = tick.tick(), if !received_visible_output => {
+                    tick_idx = tick_idx.wrapping_add(1);
+                    self.presenter.on_status(&format_waiting_status(&model_lbl, phase, started, tick_idx));
+                    continue;
+                }
+                _ = tokio::signal::ctrl_c() => {
+                    self.presenter.on_info("Stopped.");
+                    println!();
+                    return;
+                }
+            };
+            let Some(item) = next_item else {
+                break;
+            };
             match item {
                 Ok(StreamEvent::Metadata { cid, rid, rcid }) => {
                     self.context = ConversationContext { cid, rid, rcid };
                 }
                 Ok(StreamEvent::ThoughtDelta { delta }) => {
+                    phase = "Reasoning";
+                    if self.presenter.show_thoughts() {
+                        received_visible_output = true;
+                    }
                     self.presenter.on_thought_delta(&delta);
                 }
                 Ok(StreamEvent::TextDelta { delta }) => {
+                    received_visible_output = true;
                     self.presenter.on_text_delta(&delta);
                 }
                 Ok(StreamEvent::Done(res)) => {
+                    received_visible_output = true;
                     self.presenter.on_turn_complete(&res);
                     final_result = Some(res);
                 }
@@ -540,6 +588,13 @@ impl ReplFrontend {
             }
         }
     }
+}
+
+fn format_waiting_status(model: &str, phase: &str, started: Instant, tick_idx: usize) -> String {
+    const SPIN: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let secs = started.elapsed().as_secs();
+    let frame = SPIN[tick_idx % SPIN.len()];
+    format!("{frame} {phase} ({model}) · {secs}s  [Ctrl-C to cancel]")
 }
 
 fn read_multiline_block(rl: &mut DefaultEditor) -> Option<String> {

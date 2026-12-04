@@ -152,15 +152,51 @@ impl Credentials {
     pub fn cookie_header(&self) -> String {
         self.cookies
             .iter()
-            .filter(|(k, v)| {
-                !k.is_empty()
-                    && !v.is_empty()
-                    && k.bytes().all(|b| b > 32 && b < 127 && b != b';' && b != b'=')
-                    && v.bytes().all(|b| b >= 32 && b < 127 && b != b';')
-            })
+            .filter(|(k, v)| is_valid_cookie_kv(k, v))
             .map(|(k, v)| format!("{k}={v}"))
             .collect::<Vec<_>>()
             .join("; ")
+    }
+
+    /// Slimmer cookie header scoped for `gemini.google.com`, excluding
+    /// `accounts.google.com`-only cookies (`__Host-*`, `LSID`, `COMPASS`, etc.)
+    /// that bloat outbound headers and can cause edge rejections or stalls.
+    pub fn gemini_cookie_header(&self) -> String {
+        const GEMINI_COOKIES: &[&str] = &[
+            "__Secure-1PSID",
+            "__Secure-1PSIDTS",
+            "__Secure-1PSIDCC",
+            "__Secure-3PSID",
+            "__Secure-3PSIDTS",
+            "__Secure-3PSIDCC",
+            "__Secure-1PAPISID",
+            "__Secure-3PAPISID",
+            "SID",
+            "HSID",
+            "SSID",
+            "APISID",
+            "SAPISID",
+            "SIDCC",
+            "OSID",
+            "__Secure-OSID",
+            "SOCS",
+            "AEC",
+        ];
+
+        let filtered: Vec<String> = self
+            .cookies
+            .iter()
+            .filter(|(k, v)| {
+                is_valid_cookie_kv(k, v) && GEMINI_COOKIES.contains(&k.as_str())
+            })
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+
+        if filtered.is_empty() {
+            self.cookie_header()
+        } else {
+            filtered.join("; ")
+        }
     }
 
     pub fn has_required(&self) -> bool {
@@ -217,4 +253,12 @@ impl Credentials {
             Ok(false)
         }
     }
+}
+
+fn is_valid_cookie_kv(k: &str, v: &str) -> bool {
+    !k.is_empty()
+        && !v.is_empty()
+        && k.bytes()
+            .all(|b| b > 32 && b < 127 && b != b';' && b != b'=')
+        && v.bytes().all(|b| b >= 32 && b < 127 && b != b';')
 }
