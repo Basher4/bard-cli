@@ -202,6 +202,8 @@ pub enum Command {
 pub enum AuthCommand {
     /// Import session cookies from a logged-in browser (or pass cookies manually)
     Login(AuthLoginArgs),
+    /// Rotate and refresh stored session cookies via Google RotateCookies (with browser fallback)
+    Refresh,
     /// Verify active session, account email, and Google storage quota
     Status,
     /// Remove locally stored credentials

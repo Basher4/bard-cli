@@ -250,6 +250,8 @@ fn import_firefox_all() -> Result<Vec<Credentials>> {
                 cookies,
                 source: format!("firefox:{profile_name}"),
                 updated_at: Utc::now(),
+                last_rotated_at: None,
+                rotate_interval_secs: None,
             });
         }
     }
@@ -399,6 +401,8 @@ fn import_chromium_browser(spec: &ChromiumBrowserSpec) -> Result<Vec<Credentials
                 cookies,
                 source: source_label,
                 updated_at: Utc::now(),
+                last_rotated_at: None,
+                rotate_interval_secs: None,
             });
         }
     }

@@ -1,6 +1,6 @@
 use crate::action::{
-    Action, AppEvent, CopyTarget, EditOp, ExitSummary, Focus, Op, OverlayKind, QuitState, ReqId,
-    Slot, ThoughtsMode, Toast, TuiOptions, TurnId,
+    Action, AppEvent, ConnectionState, CopyTarget, EditOp, ExitSummary, Focus, Op, OverlayKind,
+    QuitState, ReqId, Slot, ThoughtsMode, Toast, TuiOptions, TurnId,
 };
 use crate::composer::{Composer, SLASH_COMMANDS};
 use crate::fuzzy::{expand_tilde, sanitize_single_line};
@@ -16,10 +16,11 @@ use crate::terminal::TerminalGuard;
 use crate::theme::{Icons, Theme};
 use crate::transcript::Transcript;
 use anyhow::Result;
+use bard_core::auth::browser::import_browser_candidates;
 use bard_core::config::{history_path, AppConfig, LocalState};
 use bard_core::{
-    AccountInfo, ConversationContext, GeminiClient, Gem, MemoryItem, ModelCatalog, SendRequest,
-    StreamEvent, ThinkingLevel,
+    AccountInfo, BrowserChoice, ConversationContext, Credentials, GeminiClient, Gem, MemoryItem,
+    ModelCatalog, SendRequest, StreamEvent, ThinkingLevel,
 };
 use bard_ui::copy_to_clipboard;
 use crossterm::event::{
@@ -48,7 +49,8 @@ enum PendingHostOp {
 }
 
 pub struct App {
-    pub client: GeminiClient,
+    pub client: Option<GeminiClient>,
+    pub conn_state: ConnectionState,
     pub config: AppConfig,
     tx: mpsc::UnboundedSender<AppEvent>,
 
@@ -61,8 +63,15 @@ pub struct App {
     pub resolved_model_label: String,
     pub gem_id: Option<String>,
     pub gem_name: Option<String>,
+    pub pending_gem_query: Option<String>,
     pub temporary: bool,
     pub save_images_dir: Option<PathBuf>,
+
+    // Loading flags for transparent user status
+    pub loading_conversation: bool,
+    pub loading_models: bool,
+    pub last_cookie_refresh: Instant,
+    cookie_refresh_inflight: bool,
 
     // Cached remote catalogs
     pub models_catalog: Option<ModelCatalog>,
@@ -102,7 +111,6 @@ pub struct App {
 
 impl App {
     pub fn new(
-        client: GeminiClient,
         config: AppConfig,
         opts: TuiOptions,
         tx: mpsc::UnboundedSender<AppEvent>,
@@ -127,18 +135,18 @@ impl App {
         sidebar.set_initial_cached(local_state.cached_conversations);
         sidebar.loading = true;
 
-        let (gem_id, gem_name) = match opts.initial_gem {
-            Some((id, name)) => (Some(id), Some(name)),
-            None => (None, None),
-        };
-
         let initial_label = opts
             .initial_model
             .clone()
             .unwrap_or_else(|| "Auto".to_string());
 
+        let has_initial_cid = !opts.initial_context.is_empty();
+
         let mut app = Self {
-            client,
+            client: None,
+            conn_state: ConnectionState::Connecting {
+                stage: "Connecting to gemini.google.com…".into(),
+            },
             config: config.clone(),
             tx,
             context: opts.initial_context,
@@ -147,10 +155,15 @@ impl App {
             thinking: opts.initial_thinking,
             resolved_model_id: None,
             resolved_model_label: initial_label,
-            gem_id,
-            gem_name,
+            gem_id: None,
+            gem_name: None,
+            pending_gem_query: opts.initial_gem_query,
             temporary: opts.temporary,
             save_images_dir: opts.save_images_dir,
+            loading_conversation: has_initial_cid,
+            loading_models: false,
+            last_cookie_refresh: Instant::now(),
+            cookie_refresh_inflight: false,
             models_catalog: None,
             gems: Vec::new(),
             memories: Vec::new(),
@@ -180,16 +193,95 @@ impl App {
             temp_deleted: false,
         };
 
-        // Kick off non-blocking initial fetches
-        app.fetch_models();
-        app.fetch_conversations(false);
-        app.fetch_account();
-        if !app.context.is_empty() {
-            let cid = app.context.cid.clone();
-            app.load_conversation(&cid);
-        }
-
+        // Start async connection immediately without blocking frame 1
+        app.start_connect();
         app
+    }
+
+    pub fn account_email(&self) -> Option<String> {
+        self.account
+            .as_ref()
+            .and_then(|a| a.email.clone())
+            .or_else(|| self.client.as_ref().and_then(|c| c.tokens().email))
+    }
+
+    /// Concise, user-facing description of what network operation the TUI is
+    /// currently waiting on (if any).
+    pub fn waiting_summary(&self) -> Option<String> {
+        if let ConnectionState::Connecting { ref stage } = self.conn_state {
+            return Some(stage.clone());
+        }
+        if self.loading_conversation {
+            return Some("Loading conversation…".to_string());
+        }
+        if let Some(ref g) = self.pending_gem_query {
+            return Some(format!("Activating Gem \"{g}\"…"));
+        }
+        match (self.loading_models, self.sidebar.loading) {
+            (true, true) => Some("Loading models & conversations…".to_string()),
+            (true, false) => Some("Loading models…".to_string()),
+            (false, true) => Some("Syncing conversations…".to_string()),
+            (false, false) => None,
+        }
+    }
+
+    fn start_connect(&mut self) {
+        let req = self.issue_req(Slot::Connect);
+        self.conn_state = ConnectionState::Connecting {
+            stage: "Loading credentials…".into(),
+        };
+        let cfg = self.config.clone();
+        let tx = self.tx.clone();
+
+        tokio::spawn(async move {
+            let creds = match Credentials::load() {
+                Ok(c) => c,
+                Err(_) => {
+                    let _ = tx.send(AppEvent::ConnectProgress {
+                        req,
+                        stage: "Importing session from browser…".into(),
+                    });
+                    let choice = BrowserChoice::parse(&cfg.browser).unwrap_or(BrowserChoice::Auto);
+                    match import_browser_candidates(choice) {
+                        Ok(mut list) if !list.is_empty() => list.remove(0),
+                        Ok(_) => {
+                            let _ = tx.send(AppEvent::ConnectFailed {
+                                req,
+                                err: "No browser session found — run `bard-cli auth login`".into(),
+                            });
+                            return;
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::ConnectFailed {
+                                req,
+                                err: e.to_string(),
+                            });
+                            return;
+                        }
+                    }
+                }
+            };
+
+            let tx_prog = tx.clone();
+            match GeminiClient::connect_with_progress(creds, &cfg, |stage| {
+                let _ = tx_prog.send(AppEvent::ConnectProgress {
+                    req,
+                    stage: stage.to_string(),
+                });
+            })
+            .await
+            {
+                Ok(client) => {
+                    let _ = tx.send(AppEvent::Connected { req, client });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ConnectFailed {
+                        req,
+                        err: e.to_string(),
+                    });
+                }
+            }
+        });
     }
 
     fn next_id(&mut self) -> u64 {
@@ -217,9 +309,13 @@ impl App {
             Some(Overlay::Account) => self.account.is_none(),
             _ => false,
         };
-        self.stream.is_some()
+        matches!(self.conn_state, ConnectionState::Connecting { .. })
+            || self.stream.is_some()
             || self.sidebar.loading
             || self.sidebar.loading_more
+            || self.loading_conversation
+            || self.loading_models
+            || self.pending_gem_query.is_some()
             || overlay_loading
             || self.toast.is_some()
             || matches!(self.quit, QuitState::ArmedAt(_))
@@ -235,8 +331,11 @@ impl App {
     // -------------------------------------------------------------------------
 
     fn fetch_models(&mut self) {
+        let Some(mut client) = self.client.clone() else {
+            return;
+        };
+        self.loading_models = true;
         let req = self.issue_req(Slot::Models);
-        let mut client = self.client.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
             if let Ok(catalog) = client.list_models().await {
@@ -246,6 +345,9 @@ impl App {
     }
 
     fn fetch_conversations(&mut self, append: bool) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         let token = if append {
             match self.sidebar.next_page_token.clone() {
                 Some(t) => Some(t),
@@ -260,7 +362,6 @@ impl App {
             self.sidebar.loading = true;
         }
         let req = self.issue_req(Slot::ConvPage);
-        let client = self.client.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
             match client.list_conversations(30, token.as_deref()).await {
@@ -278,9 +379,12 @@ impl App {
     }
 
     fn load_conversation(&mut self, cid: &str) {
+        self.loading_conversation = true;
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         let req = self.issue_req(Slot::ConvLoad);
         let cid_owned = cid.to_string();
-        let client = self.client.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
             match client.get_conversation(&cid_owned, 60).await {
@@ -302,8 +406,10 @@ impl App {
     }
 
     fn fetch_gems(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         let req = self.issue_req(Slot::Gems);
-        let client = self.client.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
             if let Ok(gems) = client.list_gems().await {
@@ -312,9 +418,23 @@ impl App {
         });
     }
 
+    fn resolve_initial_gem(&mut self, query: String) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let req = self.issue_req(Slot::GemResolve);
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = client.resolve_gem(&query).await.map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::GemResolved { req, result });
+        });
+    }
+
     fn fetch_memories(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         let req = self.issue_req(Slot::Memories);
-        let client = self.client.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
             if let Ok(items) = client.list_memories().await {
@@ -324,8 +444,10 @@ impl App {
     }
 
     fn fetch_account(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         let req = self.issue_req(Slot::Account);
-        let client = self.client.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
             if let Ok(info) = client.account_info().await {
@@ -335,8 +457,10 @@ impl App {
     }
 
     fn dispatch_search(&mut self, query: String) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         let req = self.issue_req(Slot::Search);
-        let client = self.client.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
             match client.search_conversations(&query, 20).await {
@@ -354,12 +478,35 @@ impl App {
     }
 
     fn fetch_search_preview(&mut self, cid: String) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         let req = self.issue_req(Slot::Preview);
-        let client = self.client.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
             if let Ok(detail) = client.get_conversation(&cid, 4).await {
                 let _ = tx.send(AppEvent::Preview { req, cid, detail });
+            }
+        });
+    }
+
+    fn spawn_cookie_refresh(&mut self, notify_user: bool) {
+        if self.cookie_refresh_inflight {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.cookie_refresh_inflight = true;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = client
+                .refresh_cookies()
+                .await
+                .map(|o| o.cookies_updated)
+                .map_err(|e| e.to_string());
+            if notify_user || res.is_ok() {
+                let _ = tx.send(AppEvent::CookiesRefreshed { result: res });
             }
         });
     }
@@ -408,7 +555,7 @@ impl App {
         if self.stream.is_some() {
             self.transcript.bump_streaming_headers();
             self.dirty = true;
-        } else if self.sidebar.loading || self.sidebar.loading_more || self.overlay.is_some() {
+        } else if self.animating() {
             self.dirty = true;
         }
     }
@@ -416,6 +563,79 @@ impl App {
     pub fn on_event(&mut self, ev: AppEvent) {
         self.dirty = true;
         match ev {
+            AppEvent::ConnectProgress { req, stage } => {
+                if !self.is_current_req(Slot::Connect, req) {
+                    return;
+                }
+                self.conn_state = ConnectionState::Connecting { stage };
+            }
+            AppEvent::Connected { req, client } => {
+                if !self.is_current_req(Slot::Connect, req) {
+                    return;
+                }
+                self.client = Some(client);
+                self.conn_state = ConnectionState::Connected;
+                self.last_cookie_refresh = Instant::now();
+
+                self.fetch_models();
+                self.fetch_conversations(false);
+                self.fetch_account();
+
+                if !self.context.is_empty() {
+                    let cid = self.context.cid.clone();
+                    self.load_conversation(&cid);
+                }
+                if let Some(q) = self.pending_gem_query.clone() {
+                    self.resolve_initial_gem(q);
+                }
+                // Flush any prompt queued while connecting
+                if self.stream.is_none() {
+                    if let Some(prompt) = self.queued_prompt.take() {
+                        let files: Vec<PathBuf> = self
+                            .composer
+                            .attachments
+                            .drain(..)
+                            .map(|c| c.path)
+                            .collect();
+                        self.start_turn(prompt, files);
+                    }
+                }
+            }
+            AppEvent::ConnectFailed { req, err } => {
+                if !self.is_current_req(Slot::Connect, req) {
+                    return;
+                }
+                self.sidebar.loading = false;
+                self.loading_conversation = false;
+                self.loading_models = false;
+                self.conn_state = ConnectionState::Failed(err.clone());
+                self.set_toast(Toast::error(err));
+            }
+            AppEvent::GemResolved { req, result } => {
+                if !self.is_current_req(Slot::GemResolve, req) {
+                    return;
+                }
+                self.pending_gem_query = None;
+                match result {
+                    Ok(gem) => {
+                        self.gem_id = Some(gem.id);
+                        self.gem_name = Some(gem.name.clone());
+                        self.set_toast(Toast::ok(format!("Gem: {}", gem.name)));
+                    }
+                    Err(e) => {
+                        self.set_toast(Toast::error(format!("Gem failed: {e}")));
+                    }
+                }
+            }
+            AppEvent::CookiesRefreshed { result } => {
+                self.cookie_refresh_inflight = false;
+                self.last_cookie_refresh = Instant::now();
+                match result {
+                    Ok(true) => self.set_toast(Toast::ok("Session cookies refreshed")),
+                    Ok(false) => {}
+                    Err(e) => self.set_toast(Toast::error(format!("Refresh failed: {e}"))),
+                }
+            }
             AppEvent::Stream { turn, ev } => {
                 if self.stream.as_ref().map(|s| s.turn_id) != Some(turn) {
                     return;
@@ -499,6 +719,7 @@ impl App {
                 if !self.is_current_req(Slot::ConvLoad, req) {
                     return;
                 }
+                self.loading_conversation = false;
                 self.context = detail.last_context();
                 if self.context.cid.is_empty() {
                     self.context.cid = cid;
@@ -517,6 +738,7 @@ impl App {
                 if !self.is_current_req(Slot::ConvLoad, req) {
                     return;
                 }
+                self.loading_conversation = false;
                 self.set_toast(Toast::error(format!("Load failed: {err}")));
             }
             AppEvent::SearchHits { req, hits } => {
@@ -553,6 +775,7 @@ impl App {
                 if !self.is_current_req(Slot::Models, req) {
                     return;
                 }
+                self.loading_models = false;
                 if let Some((id, label)) =
                     catalog.resolve(self.model_query.as_deref(), self.thinking)
                 {
@@ -806,6 +1029,10 @@ impl App {
                 }
                 KeyCode::Char('y') => {
                     self.update(Action::Copy(CopyTarget::LastCodeBlock));
+                    return;
+                }
+                KeyCode::Char('r') => {
+                    self.update(Action::Reconnect);
                     return;
                 }
                 _ => {}
@@ -1642,6 +1869,18 @@ impl App {
                 self.host_op = Some(PendingHostOp::ForceRedraw);
             }
 
+            Action::Reconnect => {
+                self.start_connect();
+            }
+
+            Action::RefreshSession => {
+                if self.client.is_some() {
+                    self.spawn_cookie_refresh(true);
+                } else {
+                    self.start_connect();
+                }
+            }
+
             Action::Focus(f) => {
                 self.focus = f;
                 if f == Focus::Transcript {
@@ -1845,9 +2084,8 @@ impl App {
             Action::ExportActive(dest) => {
                 if self.context.is_empty() {
                     self.set_toast(Toast::error("No active conversation to export"));
-                } else {
+                } else if let Some(client) = self.client.clone() {
                     let cid = self.context.cid.clone();
-                    let client = self.client.clone();
                     let tx = self.tx.clone();
                     tokio::spawn(async move {
                         let res = match client.get_conversation(&cid, 100).await {
@@ -1860,6 +2098,8 @@ impl App {
                             result: res,
                         });
                     });
+                } else {
+                    self.set_toast(Toast::warn("Still connecting…"));
                 }
             }
 
@@ -1879,7 +2119,10 @@ impl App {
             }
 
             Action::ConfirmRename(cid, new_title) => {
-                let client = self.client.clone();
+                let Some(client) = self.client.clone() else {
+                    self.set_toast(Toast::warn("Still connecting…"));
+                    return;
+                };
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
                     let res = client
@@ -1894,6 +2137,10 @@ impl App {
             }
 
             Action::TogglePin(cid) => {
+                let Some(client) = self.client.clone() else {
+                    self.set_toast(Toast::warn("Still connecting…"));
+                    return;
+                };
                 let currently_pinned = self
                     .sidebar
                     .conversations
@@ -1902,7 +2149,6 @@ impl App {
                     .map(|c| c.pinned)
                     .unwrap_or(false);
                 let next = !currently_pinned;
-                let client = self.client.clone();
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
                     let res = client
@@ -1933,7 +2179,10 @@ impl App {
             }
 
             Action::ConfirmDelete(cid) => {
-                let client = self.client.clone();
+                let Some(client) = self.client.clone() else {
+                    self.set_toast(Toast::warn("Still connecting…"));
+                    return;
+                };
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
                     let res = client
@@ -2065,7 +2314,10 @@ impl App {
 
             // Memories
             Action::CreateMemory(content) => {
-                let client = self.client.clone();
+                let Some(client) = self.client.clone() else {
+                    self.set_toast(Toast::warn("Still connecting…"));
+                    return;
+                };
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
                     let res = client
@@ -2080,7 +2332,10 @@ impl App {
                 });
             }
             Action::DeleteMemory(id) => {
-                let client = self.client.clone();
+                let Some(client) = self.client.clone() else {
+                    self.set_toast(Toast::warn("Still connecting…"));
+                    return;
+                };
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
                     let res = client
@@ -2214,6 +2469,17 @@ impl App {
         let hp = history_path().ok();
         self.composer.push_history(&prompt, hp.as_deref());
         self.composer.clear();
+
+        if self.client.is_none() {
+            if matches!(self.conn_state, ConnectionState::Failed(_)) {
+                self.composer.set_text(&prompt);
+                self.set_toast(Toast::error("Not connected — press ^R to reconnect"));
+                return;
+            }
+            self.queued_prompt = Some(prompt);
+            self.set_toast(Toast::info("Queued — will send as soon as connected"));
+            return;
+        }
 
         if self.stream.is_some() {
             self.queued_prompt = Some(prompt);
@@ -2398,6 +2664,8 @@ impl App {
                 }
                 self.set_toast(Toast::ok(format!("Theme: {}", self.theme.name)));
             }
+            "/refresh" => self.update(Action::RefreshSession),
+            "/reconnect" => self.update(Action::Reconnect),
             "/account" => self.update(Action::OpenOverlay(OverlayKind::Account)),
             _ => {
                 let known = SLASH_COMMANDS.iter().any(|c| c.name == cmd);
@@ -2411,6 +2679,12 @@ impl App {
     }
 
     fn start_turn(&mut self, prompt: String, files: Vec<PathBuf>) {
+        let Some(mut client) = self.client.clone() else {
+            self.queued_prompt = Some(prompt);
+            self.set_toast(Toast::info("Queued — waiting for connection"));
+            return;
+        };
+
         let attach_meta: Vec<(String, Option<u64>)> = files
             .iter()
             .map(|p| {
@@ -2438,7 +2712,6 @@ impl App {
             temporary: self.temporary,
         };
 
-        let mut client = self.client.clone();
         let label = Some(self.resolved_model_label.clone());
         let tx = self.tx.clone();
 
@@ -2506,7 +2779,9 @@ impl App {
     }
 
     fn spawn_save_image(&self, url: String, dest: PathBuf) {
-        let client = self.client.clone();
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let res = client
@@ -2522,12 +2797,13 @@ impl App {
 
     fn spawn_temp_cleanup_if_needed(&mut self) {
         if self.temporary && !self.context.is_empty() {
-            let cid = self.context.cid.clone();
-            let client = self.client.clone();
-            tokio::spawn(async move {
-                let _ = client.delete_conversation(&cid).await;
-            });
-            self.temp_deleted = true;
+            if let Some(client) = self.client.clone() {
+                let cid = self.context.cid.clone();
+                tokio::spawn(async move {
+                    let _ = client.delete_conversation(&cid).await;
+                });
+                self.temp_deleted = true;
+            }
         }
     }
 
@@ -2554,15 +2830,16 @@ impl App {
         self.stop_active_stream();
 
         if self.temporary && !self.context.is_empty() {
-            let cid = self.context.cid.clone();
-            let client = self.client.clone();
-            let res = tokio::time::timeout(
-                Duration::from_secs(3),
-                client.delete_conversation(&cid),
-            )
-            .await;
-            if matches!(res, Ok(Ok(()))) {
-                self.temp_deleted = true;
+            if let Some(client) = self.client.clone() {
+                let cid = self.context.cid.clone();
+                let res = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    client.delete_conversation(&cid),
+                )
+                .await;
+                if matches!(res, Ok(Ok(()))) {
+                    self.temp_deleted = true;
+                }
             }
         } else if !self.context.is_empty() {
             self.persist_local_state();
@@ -2585,16 +2862,14 @@ impl App {
 }
 
 /// Launch and run the full-screen `bard-cli` TUI event loop.
-pub async fn run_tui(
-    client: GeminiClient,
-    config: AppConfig,
-    opts: TuiOptions,
-) -> Result<ExitSummary> {
+///
+/// Enters the alternate screen immediately and connects to Gemini Web in the
+/// background so frame 1 appears in milliseconds with clear loading feedback.
+pub async fn run_tui(config: AppConfig, opts: TuiOptions) -> Result<ExitSummary> {
     let mut guard = TerminalGuard::enter(config.ui.mouse)?;
     let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
 
     let mut app = App::new(
-        client,
         config,
         opts,
         tx,
@@ -2605,6 +2880,11 @@ pub async fn run_tui(
     let mut term_events = TermEventStream::new();
     let mut anim_tick = tokio::time::interval(Duration::from_millis(80));
     anim_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    // Periodic check (every 60s) to trigger Google RotateCookies heartbeat on schedule (~9 min)
+    let mut keepalive_tick = tokio::time::interval(Duration::from_secs(60));
+    keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    keepalive_tick.tick().await; // consume immediate first tick
 
     #[cfg(unix)]
     let mut sigterm =
@@ -2655,6 +2935,7 @@ pub async fn run_tui(
 
         let is_dirty = app.dirty;
         let is_anim = app.animating();
+        let has_client = app.client.is_some();
 
         #[cfg(unix)]
         let sigterm_fut = async {
@@ -2681,6 +2962,14 @@ pub async fn run_tui(
             _ = tokio::time::sleep_until(tokio::time::Instant::from_std(next_frame)), if is_dirty => {}
             _ = anim_tick.tick(), if is_anim => {
                 app.on_tick();
+            }
+            _ = keepalive_tick.tick(), if has_client => {
+                if let Some(ref c) = app.client {
+                    let interval = Duration::from_secs(c.rotation_interval_secs());
+                    if app.last_cookie_refresh.elapsed() >= interval {
+                        app.spawn_cookie_refresh(false);
+                    }
+                }
             }
             _ = sigterm_fut => {
                 app.quit = QuitState::Now;

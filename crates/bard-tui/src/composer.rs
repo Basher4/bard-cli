@@ -36,6 +36,8 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
     SlashCommandDef { name: "/export", usage: "/export <file.md>", description: "Export active conversation to Markdown" },
     SlashCommandDef { name: "/mouse", usage: "/mouse [on|off]", description: "Toggle mouse capture (for text selection)" },
     SlashCommandDef { name: "/theme", usage: "/theme [ansi|gemini|mono]", description: "Switch color theme" },
+    SlashCommandDef { name: "/refresh", usage: "/refresh", description: "Rotate session cookies now" },
+    SlashCommandDef { name: "/reconnect", usage: "/reconnect", description: "Reconnect or re-import browser session" },
     SlashCommandDef { name: "/account", usage: "/account", description: "Show account info and storage quota" },
     SlashCommandDef { name: "/help", usage: "/help", description: "Show keyboard shortcuts" },
     SlashCommandDef { name: "/exit", usage: "/exit", description: "Quit bard-cli" },
@@ -681,6 +683,7 @@ impl Composer {
         chips_area: Rect,
         input_area: Rect,
         focused: bool,
+        connecting: bool,
         streaming: bool,
         temporary: bool,
         model_label: &str,
@@ -737,7 +740,13 @@ impl Composer {
 
         let mut render_lines: Vec<Line<'static>> = Vec::with_capacity(max_vis);
         if self.is_empty() {
-            let placeholder = if streaming {
+            let placeholder = if connecting {
+                if narrow {
+                    "Connecting… type to queue"
+                } else {
+                    "Connecting… you can type now and press ⏎ to queue"
+                }
+            } else if streaming {
                 "Type to queue a follow-up…"
             } else if narrow {
                 "Ask Gemini…"

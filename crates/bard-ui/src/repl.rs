@@ -171,12 +171,8 @@ impl ReplFrontend {
     }
 
     fn print_banner(&self) {
-        let email = self
-            .client
-            .tokens()
-            .email
-            .as_deref()
-            .unwrap_or("logged in");
+        let tokens = self.client.tokens();
+        let email = tokens.email.as_deref().unwrap_or("logged in");
         println!(
             "{BOLD}{CYAN}bard-cli{RESET} {DIM}• {email} • model: {} • type /help for commands{RESET}",
             self.resolved_model_label

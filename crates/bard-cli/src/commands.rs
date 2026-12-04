@@ -269,9 +269,9 @@ async fn handle_auth(
                     "Verifying session ({}) with gemini.google.com...",
                     creds.source
                 ));
-                match GeminiClient::connect(creds.clone(), cfg).await {
+                match GeminiClient::connect_exact(creds.clone(), cfg).await {
                     Ok(client) => {
-                        creds.save()?;
+                        client.credentials().save()?;
                         let info = client.account_info().await?;
                         presenter.show_account(&info);
                         return Ok(());
@@ -283,6 +283,25 @@ async fn handle_auth(
             Err(last_err
                 .map(anyhow::Error::from)
                 .unwrap_or_else(|| anyhow::anyhow!("authentication failed")))
+        }
+        AuthCommand::Refresh => {
+            presenter.on_status("Refreshing session cookies via accounts.google.com/RotateCookies...");
+            let client = connect_client(cfg).await?;
+            match client.refresh_session().await {
+                Ok(outcome) => {
+                    if outcome.cookies_updated {
+                        presenter.on_info("Rotated and saved fresh session cookies.");
+                    } else if outcome.rate_limited {
+                        presenter.on_info("Session cookies are already fresh (rotation cooldown active).");
+                    } else {
+                        presenter.on_info("Session verified and up to date.");
+                    }
+                    let info = client.account_info().await?;
+                    presenter.show_account(&info);
+                    Ok(())
+                }
+                Err(e) => Err(e.into()),
+            }
         }
         AuthCommand::Status => {
             let client = connect_client(cfg).await?;
@@ -548,8 +567,9 @@ async fn start_tui(
     temporary: bool,
     save_images_dir: Option<PathBuf>,
 ) -> Result<()> {
-    let client = connect_client(cfg).await?;
-
+    // Do NOT block on network calls before entering the TUI — load only tiny
+    // local state (< 1ms) and let the TUI connect & fetch asynchronously with
+    // clear live status indicators.
     let (initial_context, initial_title) = if let Some(ref cid) = cid {
         (
             ConversationContext {
@@ -560,20 +580,9 @@ async fn start_tui(
         )
     } else if continue_last {
         let state = LocalState::load();
-        (
-            state.last_context.unwrap_or_default(),
-            state.last_title,
-        )
+        (state.last_context.unwrap_or_default(), state.last_title)
     } else {
         (ConversationContext::default(), None)
-    };
-
-    let initial_gem = match gem.as_deref() {
-        Some(q) => {
-            let g = client.resolve_gem(q).await?;
-            Some((g.id, g.name))
-        }
-        None => None,
     };
 
     let show_thoughts_override = if cli.show_thoughts {
@@ -585,14 +594,13 @@ async fn start_tui(
     };
 
     let summary = bard_tui::run_tui(
-        client,
         cfg.clone(),
         bard_tui::TuiOptions {
             initial_model: model_query,
             initial_thinking: thinking,
             initial_context,
             initial_title,
-            initial_gem,
+            initial_gem_query: gem,
             temporary,
             save_images_dir,
             show_thoughts_override,

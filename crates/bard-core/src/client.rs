@@ -1,9 +1,13 @@
-use crate::auth::Credentials;
+use crate::auth::browser::import_browser_candidates;
+use crate::auth::{BrowserChoice, Credentials};
 use crate::config::AppConfig;
 use crate::error::{BardError, Result};
 use crate::protocol::stream::{stream_generate, EventStream, StreamParams};
 use crate::protocol::upload::upload_file;
-use crate::protocol::{base_headers, batchexecute, bootstrap_session, build_http_client, SessionTokens};
+use crate::protocol::{
+    base_headers, batchexecute, bootstrap_session, build_http_client, rotate_cookies,
+    RotateOutcome, SessionTokens,
+};
 use crate::types::{
     AccountInfo, ConversationDetail, ConversationListPage, ConversationSummary, ConversationTurn,
     Gem, MemoryItem, ModelCatalog, ModelInfo, SearchHit, SendRequest, StorageQuota, ThinkingLevel,
@@ -11,59 +15,184 @@ use crate::types::{
 };
 use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 
 #[derive(Clone)]
 pub struct GeminiClient {
     http: reqwest::Client,
-    creds: Credentials,
-    tokens: SessionTokens,
+    creds: Arc<RwLock<Credentials>>,
+    tokens: Arc<RwLock<SessionTokens>>,
     locale: String,
     cached_models: Option<ModelCatalog>,
 }
 
 impl GeminiClient {
-    pub async fn connect(mut creds: Credentials, cfg: &AppConfig) -> Result<Self> {
+    /// Connect to Gemini Web, automatically rotating stale `__Secure-1PSIDTS`
+    /// cookies via `accounts.google.com/RotateCookies` and falling back to
+    /// re-importing from the browser if the stored session expired.
+    pub async fn connect(creds: Credentials, cfg: &AppConfig) -> Result<Self> {
+        Self::connect_with_progress(creds, cfg, |_| {}).await
+    }
+
+    /// Same as `connect`, but invokes `on_status` with human-readable stages
+    /// (e.g. `"Refreshing session cookies…"`, `"Connecting to gemini.google.com…"`).
+    pub async fn connect_with_progress<F>(
+        mut creds: Credentials,
+        cfg: &AppConfig,
+        mut on_status: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(&str),
+    {
         let http = build_http_client(cfg.timeout_secs)?;
-        let tokens = bootstrap_session(&http, &mut creds).await?;
+        let mut rotated_already = false;
+
+        // 1. Proactively rotate short-lived __Secure-1PSIDTS if stale (>= ~9 min)
+        if !creds.source.starts_with("env:") && creds.needs_rotation() {
+            on_status("Refreshing session cookies…");
+            let _ = rotate_cookies(&http, &mut creds).await;
+            rotated_already = true;
+        }
+
+        // 2. Bootstrap /app session tokens
+        on_status("Connecting to gemini.google.com…");
+        let tokens = match bootstrap_session(&http, &mut creds).await {
+            Ok(t) => t,
+            Err(BardError::SessionExpired) => {
+                // 2a. Try RotateCookies once if we haven't already
+                let mut recovered = None;
+                if !rotated_already {
+                    on_status("Rotating expired session cookies…");
+                    if rotate_cookies(&http, &mut creds).await.is_ok() {
+                        on_status("Reconnecting to gemini.google.com…");
+                        if let Ok(t) = bootstrap_session(&http, &mut creds).await {
+                            recovered = Some(t);
+                        }
+                    }
+                }
+
+                // 2b. Silently re-import fresh cookies from the user's browser if stored source was a browser
+                if recovered.is_none()
+                    && !creds.source.starts_with("env:")
+                    && !creds.source.starts_with("manual:")
+                {
+                    on_status("Re-importing fresh cookies from browser…");
+                    let preferred = creds.browser_source().unwrap_or(BrowserChoice::Auto);
+                    let mut candidates = import_browser_candidates(preferred).unwrap_or_default();
+                    if candidates.is_empty() && preferred != BrowserChoice::Auto {
+                        candidates =
+                            import_browser_candidates(BrowserChoice::Auto).unwrap_or_default();
+                    }
+                    for mut cand in candidates {
+                        if let Ok(t) = bootstrap_session(&http, &mut cand).await {
+                            let _ = cand.save();
+                            creds = cand;
+                            recovered = Some(t);
+                            break;
+                        }
+                    }
+                }
+
+                recovered.ok_or(BardError::SessionExpired)?
+            }
+            Err(e) => return Err(e),
+        };
+
         Ok(Self {
             http,
-            creds,
-            tokens,
+            creds: Arc::new(RwLock::new(creds)),
+            tokens: Arc::new(RwLock::new(tokens)),
             locale: cfg.locale.clone(),
             cached_models: None,
         })
     }
 
-    pub fn tokens(&self) -> &SessionTokens {
-        &self.tokens
+    /// Connect directly using the supplied credentials without falling back to browser re-import
+    /// (used by `auth login` when probing candidate browser profiles).
+    pub async fn connect_exact(mut creds: Credentials, cfg: &AppConfig) -> Result<Self> {
+        let http = build_http_client(cfg.timeout_secs)?;
+        let tokens = bootstrap_session(&http, &mut creds).await?;
+        Ok(Self {
+            http,
+            creds: Arc::new(RwLock::new(creds)),
+            tokens: Arc::new(RwLock::new(tokens)),
+            locale: cfg.locale.clone(),
+            cached_models: None,
+        })
     }
 
-    pub fn credentials(&self) -> &Credentials {
-        &self.creds
+    pub fn tokens(&self) -> SessionTokens {
+        self.tokens.read().unwrap().clone()
+    }
+
+    pub fn credentials(&self) -> Credentials {
+        self.creds.read().unwrap().clone()
+    }
+
+    pub fn rotation_interval_secs(&self) -> u64 {
+        self.creds.read().unwrap().rotation_interval_secs()
+    }
+
+    /// Proactively rotate `__Secure-1PSIDTS` / `SIDCC` cookies via `accounts.google.com/RotateCookies`
+    /// and update the shared credential store for all cloned `GeminiClient` handles.
+    pub async fn refresh_cookies(&self) -> Result<RotateOutcome> {
+        let mut creds = self.credentials();
+        let outcome = rotate_cookies(&self.http, &mut creds).await?;
+        *self.creds.write().unwrap() = creds;
+        Ok(outcome)
+    }
+
+    /// Refresh both cookies (via `RotateCookies`) and `/app` session tokens (`SNlM0e`, `cfb2h`, `FdrFJe`).
+    pub async fn refresh_session(&self) -> Result<RotateOutcome> {
+        let mut creds = self.credentials();
+        let outcome = rotate_cookies(&self.http, &mut creds).await?;
+        if let Ok(new_tokens) = bootstrap_session(&self.http, &mut creds).await {
+            *self.tokens.write().unwrap() = new_tokens;
+        }
+        *self.creds.write().unwrap() = creds;
+        Ok(outcome)
+    }
+
+    async fn call_rpc(&self, rpcid: &str, payload_json: &str) -> Result<Vec<Value>> {
+        let creds = self.credentials();
+        let tokens = self.tokens();
+        match batchexecute(&self.http, &creds, &tokens, &self.locale, rpcid, payload_json).await {
+            Ok(frames) => Ok(frames),
+            Err(BardError::SessionExpired) => {
+                // Attempt one transparent cookie + token refresh and retry
+                let _ = self.refresh_session().await;
+                let creds2 = self.credentials();
+                let tokens2 = self.tokens();
+                batchexecute(
+                    &self.http,
+                    &creds2,
+                    &tokens2,
+                    &self.locale,
+                    rpcid,
+                    payload_json,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn account_info(&self) -> Result<AccountInfo> {
         let storage = self.get_storage_quota().await.ok().flatten();
+        let tokens = self.tokens();
+        let creds = self.credentials();
         Ok(AccountInfo {
-            email: self.tokens.email.clone(),
-            user_id: self.tokens.user_id.clone(),
-            build_label: self.tokens.bl.clone(),
-            cookie_source: self.creds.source.clone(),
-            cookie_count: self.creds.cookies.len(),
+            email: tokens.email,
+            user_id: tokens.user_id,
+            build_label: tokens.bl,
+            cookie_source: creds.source,
+            cookie_count: creds.cookies.len(),
             storage,
         })
     }
 
     pub async fn get_storage_quota(&self) -> Result<Option<StorageQuota>> {
-        let frames = batchexecute(
-            &self.http,
-            &self.creds,
-            &self.tokens,
-            &self.locale,
-            "yrsZZd",
-            "[]",
-        )
-        .await?;
+        let frames = self.call_rpc("yrsZZd", "[]").await?;
         let Some(first) = frames.first() else {
             return Ok(None);
         };
@@ -86,15 +215,7 @@ impl GeminiClient {
             return Ok(cat.clone());
         }
 
-        let frames = batchexecute(
-            &self.http,
-            &self.creds,
-            &self.tokens,
-            &self.locale,
-            "otAQ7b",
-            "[]",
-        )
-        .await?;
+        let frames = self.call_rpc("otAQ7b", "[]").await?;
 
         let mut models = Vec::new();
         if let Some(root) = frames.first() {
@@ -178,10 +299,15 @@ impl GeminiClient {
             uploaded.push(upload_file(&self.http, path).await?);
         }
 
+        // Proactively rotate cookies before streaming if due so __Secure-1PSIDTS never goes stale mid-session
+        if !self.credentials().source.starts_with("env:") && self.credentials().needs_rotation() {
+            let _ = self.refresh_cookies().await;
+        }
+
         stream_generate(
             self.http.clone(),
-            self.creds.clone(),
-            self.tokens.clone(),
+            self.credentials(),
+            self.tokens(),
             StreamParams {
                 prompt: req.prompt,
                 model_id: req.model_id,
@@ -202,15 +328,7 @@ impl GeminiClient {
         page_token: Option<&str>,
     ) -> Result<ConversationListPage> {
         let payload = serde_json::to_string(&json!([limit, page_token, [0, null, 1]]))?;
-        let frames = batchexecute(
-            &self.http,
-            &self.creds,
-            &self.tokens,
-            &self.locale,
-            "MaZiqc",
-            &payload,
-        )
-        .await?;
+        let frames = self.call_rpc("MaZiqc", &payload).await?;
 
         let mut items = Vec::new();
         let mut next_page_token = None;
@@ -262,15 +380,7 @@ impl GeminiClient {
     /// Server-side full-text conversation search via `qNCTkf` (`SearchConversations`).
     pub async fn search_conversations(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
         let payload = serde_json::to_string(&json!([query, limit]))?;
-        let frames = batchexecute(
-            &self.http,
-            &self.creds,
-            &self.tokens,
-            &self.locale,
-            "qNCTkf",
-            &payload,
-        )
-        .await?;
+        let frames = self.call_rpc("qNCTkf", &payload).await?;
 
         let mut hits = Vec::new();
         if let Some(arr) = frames
@@ -315,15 +425,7 @@ impl GeminiClient {
     pub async fn get_conversation(&self, cid: &str, limit: usize) -> Result<ConversationDetail> {
         let cid_norm = normalize_cid(cid);
         let payload = serde_json::to_string(&json!([cid_norm, limit, null, 1, [0], [4], null, 1]))?;
-        let frames = batchexecute(
-            &self.http,
-            &self.creds,
-            &self.tokens,
-            &self.locale,
-            "hNvQHb",
-            &payload,
-        )
-        .await?;
+        let frames = self.call_rpc("hNvQHb", &payload).await?;
 
         let mut turns = Vec::new();
         if let Some(raw_turns) = frames
@@ -404,15 +506,7 @@ impl GeminiClient {
     pub async fn rename_conversation(&self, cid: &str, new_title: &str) -> Result<()> {
         let cid_norm = normalize_cid(cid);
         let payload = serde_json::to_string(&json!([null, [["title"]], [cid_norm, new_title]]))?;
-        batchexecute(
-            &self.http,
-            &self.creds,
-            &self.tokens,
-            &self.locale,
-            "MUAZcd",
-            &payload,
-        )
-        .await?;
+        self.call_rpc("MUAZcd", &payload).await?;
         Ok(())
     }
 
@@ -420,15 +514,7 @@ impl GeminiClient {
     pub async fn pin_conversation(&self, cid: &str, pinned: bool) -> Result<()> {
         let cid_norm = normalize_cid(cid);
         let payload = serde_json::to_string(&json!([[cid_norm], pinned]))?;
-        batchexecute(
-            &self.http,
-            &self.creds,
-            &self.tokens,
-            &self.locale,
-            "YRqng",
-            &payload,
-        )
-        .await?;
+        self.call_rpc("YRqng", &payload).await?;
         Ok(())
     }
 
@@ -436,15 +522,7 @@ impl GeminiClient {
     pub async fn delete_conversation(&self, cid: &str) -> Result<()> {
         let cid_norm = normalize_cid(cid);
         let payload = serde_json::to_string(&json!([cid_norm]))?;
-        batchexecute(
-            &self.http,
-            &self.creds,
-            &self.tokens,
-            &self.locale,
-            "GzXR5e",
-            &payload,
-        )
-        .await?;
+        self.call_rpc("GzXR5e", &payload).await?;
         Ok(())
     }
 
@@ -453,15 +531,7 @@ impl GeminiClient {
         let mut out = Vec::new();
         for (kind, is_custom) in [(2, true), (3, false)] {
             let payload = serde_json::to_string(&json!([kind, [self.locale], 0]))?;
-            let frames = batchexecute(
-                &self.http,
-                &self.creds,
-                &self.tokens,
-                &self.locale,
-                "CNgdBe",
-                &payload,
-            )
-            .await?;
+            let frames = self.call_rpc("CNgdBe", &payload).await?;
             if let Some(arr) = frames
                 .first()
                 .and_then(|v| v.get(2))
@@ -509,15 +579,7 @@ impl GeminiClient {
 
     /// List Saved Info / Memories via `ZKcapf` (`ListMemories`).
     pub async fn list_memories(&self) -> Result<Vec<MemoryItem>> {
-        let frames = batchexecute(
-            &self.http,
-            &self.creds,
-            &self.tokens,
-            &self.locale,
-            "ZKcapf",
-            "[]",
-        )
-        .await?;
+        let frames = self.call_rpc("ZKcapf", "[]").await?;
         let mut out = Vec::new();
         if let Some(arr) = frames
             .first()
@@ -546,15 +608,7 @@ impl GeminiClient {
     /// Create a Saved Info / Memory item via `xVRQX` (`CreateMemory`).
     pub async fn create_memory(&self, content: &str) -> Result<Option<String>> {
         let payload = serde_json::to_string(&json!([[null, content]]))?;
-        let frames = batchexecute(
-            &self.http,
-            &self.creds,
-            &self.tokens,
-            &self.locale,
-            "xVRQX",
-            &payload,
-        )
-        .await?;
+        let frames = self.call_rpc("xVRQX", &payload).await?;
         let id = frames
             .first()
             .and_then(|v| v.get(0))
@@ -567,15 +621,7 @@ impl GeminiClient {
     /// Delete a Saved Info / Memory item via `Ok9j9b` (`DeleteMemory`).
     pub async fn delete_memory(&self, id: &str) -> Result<()> {
         let payload = serde_json::to_string(&json!([id]))?;
-        batchexecute(
-            &self.http,
-            &self.creds,
-            &self.tokens,
-            &self.locale,
-            "Ok9j9b",
-            &payload,
-        )
-        .await?;
+        self.call_rpc("Ok9j9b", &payload).await?;
         Ok(())
     }
 
@@ -589,7 +635,7 @@ impl GeminiClient {
         let resp = self
             .http
             .get(&full_url)
-            .headers(base_headers(&self.creds)?)
+            .headers(base_headers(&self.credentials())?)
             .send()
             .await?;
         if !resp.status().is_success() {

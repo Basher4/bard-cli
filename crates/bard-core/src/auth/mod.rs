@@ -38,6 +38,10 @@ pub struct Credentials {
     pub cookies: BTreeMap<String, String>,
     pub source: String,
     pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub last_rotated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub rotate_interval_secs: Option<u64>,
 }
 
 impl Credentials {
@@ -65,6 +69,8 @@ impl Credentials {
             cookies,
             source: source.into(),
             updated_at: Utc::now(),
+            last_rotated_at: None,
+            rotate_interval_secs: None,
         })
     }
 
@@ -80,7 +86,67 @@ impl Credentials {
             cookies,
             source: source.into(),
             updated_at: Utc::now(),
+            last_rotated_at: None,
+            rotate_interval_secs: None,
         }
+    }
+
+    /// True if enough time has elapsed since the last cookie rotation/import
+    /// to proactively refresh `__Secure-1PSIDTS` via `accounts.google.com/RotateCookies`.
+    pub fn needs_rotation(&self) -> bool {
+        let reference = self.last_rotated_at.unwrap_or(self.updated_at);
+        let interval = self.rotate_interval_secs.unwrap_or(600);
+        let threshold = interval.saturating_sub(60).clamp(180, 900) as i64;
+        Utc::now().signed_duration_since(reference).num_seconds() >= threshold
+    }
+
+    /// Recommended background rotation interval in seconds (Google `identity.hfcr` minus margin).
+    pub fn rotation_interval_secs(&self) -> u64 {
+        self.rotate_interval_secs
+            .unwrap_or(600)
+            .saturating_sub(60)
+            .clamp(300, 900)
+    }
+
+    /// Parse the browser family from `self.source` (e.g. `"firefox:..."` -> `Some(BrowserChoice::Firefox)`).
+    pub fn browser_source(&self) -> Option<BrowserChoice> {
+        let prefix = self.source.split(':').next()?;
+        match prefix {
+            "firefox" => Some(BrowserChoice::Firefox),
+            "chrome" => Some(BrowserChoice::Chrome),
+            "brave" => Some(BrowserChoice::Brave),
+            "chromium" => Some(BrowserChoice::Chromium),
+            "orca" => Some(BrowserChoice::Orca),
+            _ => None,
+        }
+    }
+
+    /// Merge raw `Set-Cookie` header strings into this credential jar.
+    /// Returns `true` if any cookie value changed.
+    pub fn merge_set_cookie_headers<'a, I>(&mut self, headers: I) -> bool
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let mut updated = false;
+        for raw in headers {
+            if let Some(pair) = raw.split(';').next() {
+                if let Some((k, v)) = pair.split_once('=') {
+                    let k = k.trim();
+                    let v = v.trim();
+                    if !k.is_empty()
+                        && !v.is_empty()
+                        && self.cookies.get(k).map(|c| c.as_str()) != Some(v)
+                    {
+                        self.cookies.insert(k.to_string(), v.to_string());
+                        updated = true;
+                    }
+                }
+            }
+        }
+        if updated {
+            self.updated_at = Utc::now();
+        }
+        updated
     }
 
     pub fn cookie_header(&self) -> String {

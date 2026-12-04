@@ -6,8 +6,8 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement, BeginSynchronizedUpdate,
-    EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, BeginSynchronizedUpdate, EndSynchronizedUpdate,
+    EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
@@ -130,7 +130,10 @@ fn enter_terminal_modes(enable_mouse: bool) -> Result<bool> {
         execute!(out, EnableMouseCapture)?;
     }
 
-    let kb = matches!(supports_keyboard_enhancement(), Ok(true));
+    // Enable Kitty keyboard enhancement directly on known-supporting terminals
+    // without calling `supports_keyboard_enhancement()`, which can block for 2s
+    // on terminals/multiplexers that don't reply to CSI ? u.
+    let kb = terminal_supports_kitty_keys();
     if kb {
         let _ = execute!(
             out,
@@ -145,6 +148,40 @@ fn enter_terminal_modes(enable_mouse: bool) -> Result<bool> {
     MOUSE_ENABLED.store(enable_mouse, Ordering::SeqCst);
     ACTIVE.store(true, Ordering::SeqCst);
     Ok(kb)
+}
+
+fn terminal_supports_kitty_keys() -> bool {
+    if std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some() {
+        return false;
+    }
+    if std::env::var_os("KITTY_WINDOW_ID").is_some()
+        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+        || std::env::var_os("WEZTERM_EXECUTABLE").is_some()
+        || std::env::var_os("ALACRITTY_SOCKET").is_some()
+    {
+        return true;
+    }
+    if let Ok(tp) = std::env::var("TERM_PROGRAM") {
+        let low = tp.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "kitty" | "ghostty" | "wezterm" | "iterm.app" | "alacritty" | "foot" | "rio"
+        ) {
+            return true;
+        }
+    }
+    if let Ok(term) = std::env::var("TERM") {
+        let low = term.to_ascii_lowercase();
+        if low.contains("kitty")
+            || low.contains("ghostty")
+            || low.contains("wezterm")
+            || low.contains("alacritty")
+            || low.contains("foot")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Idempotent reverse-order cleanup safe to call from Drop or a panic hook.

@@ -74,6 +74,12 @@ pub const KEYBINDINGS: &[KeyBindingDoc] = &[
     },
     KeyBindingDoc {
         context: KeyContext::Global,
+        key: "^R",
+        short_label: "reconnect",
+        description: "Reconnect or refresh browser session",
+    },
+    KeyBindingDoc {
+        context: KeyContext::Global,
         key: "Tab",
         short_label: "focus",
         description: "Cycle focus between panes",

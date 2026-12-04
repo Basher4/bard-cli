@@ -1,4 +1,4 @@
-use crate::action::{Focus, QuitState, ToastKind};
+use crate::action::{ConnectionState, Focus, QuitState, ToastKind};
 use crate::app::App;
 use crate::fuzzy::{format_relative_time, sanitize_single_line, truncate_end, truncate_middle};
 use crate::keymap::context_hints;
@@ -127,12 +127,14 @@ pub fn render(app: &mut App, frame: &mut Frame) {
 
     // 6. Multi-line composer (rule + chips + input + completion popup)
     let composer_focused = app.focus == Focus::Composer && app.overlay.is_none();
+    let connecting = matches!(app.conn_state, ConnectionState::Connecting { .. });
     app.composer.render(
         frame,
         layout.composer_rule,
         layout.composer_chips,
         layout.composer_input,
         composer_focused,
+        connecting,
         app.stream.is_some(),
         app.temporary,
         &app.resolved_model_label,
@@ -227,22 +229,60 @@ fn render_header(app: &App, frame: &mut Frame, area: Rect, bp: Breakpoint) {
         String::new()
     };
 
-    let (left_prefix, right_text) = match bp {
+    let waiting = app.waiting_summary();
+    let (left_prefix, right_text, is_waiting) = match bp {
         Breakpoint::Wide => {
-            let email = app
-                .account
-                .as_ref()
-                .and_then(|a| a.email.clone())
-                .or_else(|| app.client.tokens().email.clone())
-                .unwrap_or_default();
-            (String::new(), email)
+            if let Some(msg) = waiting {
+                (
+                    String::new(),
+                    format!("{} {msg}", app.icons.spinner_frame(app.spinner_tick)),
+                    true,
+                )
+            } else if matches!(app.conn_state, ConnectionState::Failed(_)) {
+                (
+                    String::new(),
+                    format!("{} disconnected (^R retry)", app.icons.error),
+                    false,
+                )
+            } else {
+                let email = app.account_email().unwrap_or_default();
+                (String::new(), email, false)
+            }
         }
-        Breakpoint::Medium => (format!("{} bard  ", app.icons.spark), "^B chats".to_string()),
-        Breakpoint::Narrow => (String::new(), abbreviate_model(&app.resolved_model_label)),
+        Breakpoint::Medium => {
+            if let Some(msg) = waiting {
+                (
+                    format!("{} bard  ", app.icons.spark),
+                    format!("{} {msg}", app.icons.spinner_frame(app.spinner_tick)),
+                    true,
+                )
+            } else {
+                (
+                    format!("{} bard  ", app.icons.spark),
+                    "^B chats".to_string(),
+                    false,
+                )
+            }
+        }
+        Breakpoint::Narrow => {
+            if let Some(msg) = waiting {
+                (
+                    String::new(),
+                    format!("{} {msg}", app.icons.spinner_frame(app.spinner_tick)),
+                    true,
+                )
+            } else {
+                (String::new(), abbreviate_model(&app.resolved_model_label), false)
+            }
+        }
     };
 
     let total = area.width as usize;
-    let right_max = (total / 3).max(8);
+    let right_max = if is_waiting {
+        (total / 2).max(16)
+    } else {
+        (total / 3).max(8)
+    };
     let right_cut = if total < 30 {
         String::new()
     } else {
@@ -267,10 +307,16 @@ fn render_header(app: &App, frame: &mut Frame, area: Rect, bp: Breakpoint) {
         spans.push(Span::styled(pin_str, app.theme.pin));
     }
     if !right_cut.is_empty() {
-        let right_style = match bp {
-            Breakpoint::Narrow => app.theme.model_badge,
-            Breakpoint::Medium => app.theme.status_key,
-            Breakpoint::Wide => app.theme.muted,
+        let right_style = if is_waiting {
+            app.theme.accent
+        } else if matches!(app.conn_state, ConnectionState::Failed(_)) {
+            app.theme.danger
+        } else {
+            match bp {
+                Breakpoint::Narrow => app.theme.model_badge,
+                Breakpoint::Medium => app.theme.status_key,
+                Breakpoint::Wide => app.theme.muted,
+            }
         };
         spans.push(Span::raw(" ".repeat(gap)));
         spans.push(Span::styled(right_cut, right_style));
@@ -291,6 +337,33 @@ fn render_empty_state(
         return;
     }
 
+    // If user opened/resumed a conversation and we're waiting for its turns, show a crisp loading view
+    if app.loading_conversation {
+        let mid_y = area.y + area.height / 2;
+        let label = app
+            .title
+            .as_deref()
+            .map(sanitize_single_line)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| app.context.cid.clone());
+        let line = Line::from(vec![
+            Span::styled(
+                format!("{} ", app.icons.spinner_frame(app.spinner_tick)),
+                app.theme.accent,
+            ),
+            Span::styled(
+                format!(
+                    "Loading conversation \"{}\"…",
+                    truncate_end(&label, area.width.saturating_sub(28) as usize, app.icons.ellipsis)
+                ),
+                app.theme.muted,
+            ),
+        ])
+        .centered();
+        frame.render_widget(Paragraph::new(line), Rect::new(area.x, mid_y, area.width, 1));
+        return;
+    }
+
     let recents: Vec<_> = app.sidebar.conversations.iter().take(5).cloned().collect();
     if !recents.is_empty() && app.transcript.empty_recent_selected >= recents.len() {
         app.transcript.empty_recent_selected = recents.len() - 1;
@@ -302,12 +375,16 @@ fn render_empty_state(
         area.width.saturating_sub(6).min(56)
     };
     let start_x = area.x + (area.width.saturating_sub(block_w)) / 2;
-    let content_h = 4 + if recents.is_empty() {
-        0
-    } else {
-        recents.len() as u16 + 2
-    };
-    let top_y = area.y + ((area.height as f32 * 0.30) as u16).min(area.height.saturating_sub(content_h));
+    let has_status_row = app.waiting_summary().is_some()
+        || matches!(app.conn_state, ConnectionState::Failed(_));
+    let content_h = 4
+        + if has_status_row { 2 } else { 0 }
+        + if recents.is_empty() {
+            0
+        } else {
+            recents.len() as u16 + 2
+        };
+    let top_y = area.y + ((area.height as f32 * 0.28) as u16).min(area.height.saturating_sub(content_h));
 
     // Centered brand title
     let brand = Line::from(vec![
@@ -319,16 +396,19 @@ fn render_empty_state(
 
     // Model · email subtitle
     let email = app
-        .account
-        .as_ref()
-        .and_then(|a| a.email.as_deref())
-        .or(app.client.tokens().email.as_deref())
-        .unwrap_or("Gemini Web");
+        .account_email()
+        .unwrap_or_else(|| "Gemini Web".to_string());
     let subtitle = Line::from(vec![
         Span::styled(app.resolved_model_label.clone(), app.theme.model_badge),
         Span::styled(format!(" {} ", app.icons.dot), app.theme.muted),
         Span::styled(
-            truncate_end(email, (block_w as usize).saturating_sub(app.resolved_model_label.width() + 4).max(8), app.icons.ellipsis),
+            truncate_end(
+                &email,
+                (block_w as usize)
+                    .saturating_sub(app.resolved_model_label.width() + 4)
+                    .max(8),
+                app.icons.ellipsis,
+            ),
             app.theme.muted,
         ),
     ])
@@ -338,6 +418,44 @@ fn render_empty_state(
     }
 
     let mut y = top_y + 3;
+
+    // Live connection / loading / error banner right below the brand header
+    if let Some(msg) = app.waiting_summary() {
+        if y < area.y + area.height {
+            let line = Line::from(vec![
+                Span::styled(
+                    format!("{} ", app.icons.spinner_frame(app.spinner_tick)),
+                    app.theme.accent,
+                ),
+                Span::styled(
+                    truncate_end(&msg, (block_w as usize).saturating_sub(3), app.icons.ellipsis),
+                    app.theme.muted,
+                ),
+            ])
+            .centered();
+            frame.render_widget(Paragraph::new(line), Rect::new(start_x, y, block_w, 1));
+            y += 2;
+        }
+    } else if let ConnectionState::Failed(ref err) = app.conn_state {
+        if y + 1 < area.y + area.height {
+            let err_line = Line::from(vec![
+                Span::styled(format!("{} ", app.icons.error), app.theme.danger_bold),
+                Span::styled(
+                    truncate_end(err, (block_w as usize).saturating_sub(3), app.icons.ellipsis),
+                    app.theme.danger,
+                ),
+            ])
+            .centered();
+            let hint_line = Line::from(vec![
+                Span::styled("^R", app.theme.status_key),
+                Span::styled(" retry / re-import from browser", app.theme.muted),
+            ])
+            .centered();
+            frame.render_widget(Paragraph::new(err_line), Rect::new(start_x, y, block_w, 1));
+            frame.render_widget(Paragraph::new(hint_line), Rect::new(start_x, y + 1, block_w, 1));
+            y += 3;
+        }
+    }
 
     // Focusable Recent list (at most 5 items)
     if !recents.is_empty() && y + 2 < area.y + area.height {

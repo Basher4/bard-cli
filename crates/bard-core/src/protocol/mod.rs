@@ -16,6 +16,7 @@ pub const BATCHEXECUTE_URL: &str = "https://gemini.google.com/_/BardChatUi/data/
 pub const STREAM_GENERATE_URL: &str =
     "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate";
 pub const UPLOAD_URL: &str = "https://content-push.googleapis.com/upload";
+pub const ROTATE_COOKIES_URL: &str = "https://accounts.google.com/RotateCookies";
 pub const DEFAULT_UA: &str =
     "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0";
 
@@ -89,6 +90,108 @@ pub fn base_headers(creds: &Credentials) -> Result<HeaderMap> {
     Ok(headers)
 }
 
+#[derive(Debug, Clone)]
+pub struct RotateOutcome {
+    /// Whether any cookies were updated by `Set-Cookie`.
+    pub cookies_updated: bool,
+    /// Server-recommended rotation cadence (`identity.hfcr`, typically 600s).
+    pub interval_secs: Option<u64>,
+    /// True if Google returned HTTP 429 (cooldown still active — cookies recently rotated).
+    pub rate_limited: bool,
+}
+
+/// Rotate Google's short-lived `__Secure-1PSIDTS` / `__Secure-1PSIDCC` / `SIDCC`
+/// cookies using `POST https://accounts.google.com/RotateCookies`, matching the
+/// background `RotateCookiesPage` heartbeat run by Gemini Web in the browser.
+pub async fn rotate_cookies(
+    http: &reqwest::Client,
+    creds: &mut Credentials,
+) -> Result<RotateOutcome> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        COOKIE,
+        HeaderValue::from_str(&creds.cookie_header())
+            .map_err(|e| BardError::Protocol(format!("invalid cookie header: {e}")))?,
+    );
+    headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_UA));
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(
+        ORIGIN,
+        HeaderValue::from_static("https://accounts.google.com"),
+    );
+    headers.insert(
+        REFERER,
+        HeaderValue::from_static("https://accounts.google.com/"),
+    );
+
+    let resp = send_with_retry(|| {
+        http.post(ROTATE_COOKIES_URL)
+            .headers(headers.clone())
+            .body("[000,\"-0000000000000000000\"]")
+            .send()
+    })
+    .await?;
+
+    let status = resp.status();
+    let set_cookie_strs: Vec<String> = resp
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
+        .collect();
+    let cookies_updated =
+        creds.merge_set_cookie_headers(set_cookie_strs.iter().map(|s| s.as_str()));
+
+    let body = resp.text().await.unwrap_or_default();
+    let interval_secs = parse_hfcr_interval(&body);
+
+    if status.as_u16() == 401 || status.as_u16() == 403 {
+        return Err(BardError::SessionExpired);
+    }
+
+    let rate_limited = status.as_u16() == 429;
+    if !status.is_success() && !rate_limited {
+        return Err(BardError::Protocol(format!(
+            "RotateCookies returned HTTP {status}"
+        )));
+    }
+
+    creds.last_rotated_at = Some(chrono::Utc::now());
+    if let Some(secs) = interval_secs {
+        creds.rotate_interval_secs = Some(secs);
+    }
+    if !creds.source.starts_with("env:") {
+        let _ = creds.save();
+    }
+
+    Ok(RotateOutcome {
+        cookies_updated,
+        interval_secs,
+        rate_limited,
+    })
+}
+
+fn parse_hfcr_interval(body: &str) -> Option<u64> {
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("[[") {
+            continue;
+        }
+        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) {
+            for item in items {
+                if let Some(arr) = item.as_array() {
+                    if arr.first().and_then(|v| v.as_str()) == Some("identity.hfcr") {
+                        if let Some(secs) = arr.get(1).and_then(|v| v.as_u64()) {
+                            return Some(secs);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Fetch `https://gemini.google.com/app` and extract `SNlM0e`, `cfb2h`, `FdrFJe`, and account metadata.
 /// Also merges any rotated `Set-Cookie` values back into `creds`.
 pub async fn bootstrap_session(
@@ -103,23 +206,15 @@ pub async fn bootstrap_session(
         return Err(BardError::SessionExpired);
     }
 
-    let mut updated_cookies = false;
-    for val in resp.headers().get_all(reqwest::header::SET_COOKIE) {
-        if let Ok(s) = val.to_str() {
-            if let Some(pair) = s.split(';').next() {
-                if let Some((k, v)) = pair.split_once('=') {
-                    let k = k.trim();
-                    let v = v.trim();
-                    if !k.is_empty() && !v.is_empty() && creds.cookies.get(k).map(|c| c.as_str()) != Some(v) {
-                        creds.cookies.insert(k.to_string(), v.to_string());
-                        updated_cookies = true;
-                    }
-                }
-            }
-        }
-    }
+    let set_cookie_strs: Vec<String> = resp
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
+        .collect();
+    let updated_cookies =
+        creds.merge_set_cookie_headers(set_cookie_strs.iter().map(|s| s.as_str()));
     if updated_cookies && !creds.source.starts_with("env:") {
-        creds.updated_at = chrono::Utc::now();
         let _ = creds.save();
     }
 
@@ -195,6 +290,9 @@ pub async fn batchexecute(
 
     let status = resp.status();
     let body = resp.text().await?;
+    if status.as_u16() == 401 || status.as_u16() == 403 {
+        return Err(BardError::SessionExpired);
+    }
     if !status.is_success() {
         return Err(BardError::Protocol(format!(
             "batchexecute {rpcid} returned HTTP {status}"

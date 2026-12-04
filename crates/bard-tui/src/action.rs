@@ -1,6 +1,6 @@
 use bard_core::{
-    AccountInfo, ConversationContext, ConversationDetail, ConversationListPage, Gem, MemoryItem,
-    ModelCatalog, SearchHit, StreamEvent, ThinkingLevel,
+    AccountInfo, ConversationContext, ConversationDetail, ConversationListPage, GeminiClient, Gem,
+    MemoryItem, ModelCatalog, SearchHit, StreamEvent, ThinkingLevel,
 };
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -15,10 +15,17 @@ pub struct TuiOptions {
     pub initial_thinking: Option<ThinkingLevel>,
     pub initial_context: ConversationContext,
     pub initial_title: Option<String>,
-    pub initial_gem: Option<(String, String)>,
+    pub initial_gem_query: Option<String>,
     pub temporary: bool,
     pub save_images_dir: Option<PathBuf>,
     pub show_thoughts_override: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionState {
+    Connecting { stage: String },
+    Connected,
+    Failed(String),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -120,6 +127,8 @@ pub enum Action {
     Quit,
     Suspend,
     Redraw,
+    Reconnect,
+    RefreshSession,
     Focus(Focus),
     FocusNext,
     FocusPrev,
@@ -195,12 +204,14 @@ pub enum Action {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Slot {
+    Connect,
     ConvPage,
     ConvLoad,
     Search,
     Preview,
     Models,
     Gems,
+    GemResolve,
     Memories,
     Account,
 }
@@ -215,8 +226,26 @@ pub enum Op {
     SaveImage(PathBuf),
 }
 
-#[derive(Debug)]
 pub enum AppEvent {
+    ConnectProgress {
+        req: ReqId,
+        stage: String,
+    },
+    Connected {
+        req: ReqId,
+        client: GeminiClient,
+    },
+    ConnectFailed {
+        req: ReqId,
+        err: String,
+    },
+    GemResolved {
+        req: ReqId,
+        result: Result<Gem, String>,
+    },
+    CookiesRefreshed {
+        result: Result<bool, String>,
+    },
     Stream {
         turn: TurnId,
         ev: StreamEvent,

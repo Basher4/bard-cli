@@ -29,10 +29,26 @@ Requests to `gemini.google.com` authenticate via standard Google first-party coo
 
 > **Failure mode to recognize:** When `__Secure-1PSIDTS` becomes stale, `GET /app` and `batchexecute` RPCs often continue returning HTTP 200, while `StreamGenerate` responds with a generic error string (`"Sorry, something went wrong. Please try your request again."` or `"I encountered an error doing what you asked."`). Refreshing cookies (`bard-cli auth login`) or persisting rotated `Set-Cookie` headers resolves it.
 
-### Cookie Persistence & Rotation
-- `bard-cli` stores imported cookies in `~/.config/bard-cli/credentials.json` (`0600` permissions) — see [auth/mod.rs](crates/bard-core/src/auth/mod.rs).
-- During session bootstrap (`GET /app`), any `Set-Cookie` headers returned by Google are automatically merged back into `credentials.json` ([protocol/mod.rs](crates/bard-core/src/protocol/mod.rs)).
-- Environment overrides (`BARD_COOKIE`, or `BARD_1PSID` + `BARD_1PSIDTS`) bypass the local file.
+### Cookie Persistence & Automatic Rotation (`RotateCookies`)
+Google's Gemini Web frontend runs a hidden `RotateCookiesPage` heartbeat that periodically refreshes `__Secure-1PSIDTS`, `__Secure-3PSIDTS`, `SIDCC`, `__Secure-1PSIDCC`, and `__Secure-3PSIDCC` via:
+
+```text
+POST https://accounts.google.com/RotateCookies
+Content-Type: application/json
+Cookie: <current cookies>
+
+[000,"-0000000000000000000"]
+```
+
+- **HTTP 200**: Returns fresh `Set-Cookie` headers for `__Secure-1PSIDTS`, `__Secure-3PSIDTS`, `SIDCC`, `__Secure-1PSIDCC`, and `__Secure-3PSIDCC`, along with a body like `)]}'\n\n[["identity.hfcr",600],["di",37]]` where `identity.hfcr` (`600` seconds = 10 min) is Google's recommended high-frequency rotation interval.
+- **HTTP 429**: Cooldown still active (rotated recently); still returns `SIDCC`/`__Secure-*PSIDCC` and the `identity.hfcr` cadence.
+
+How `bard-cli` keeps sessions alive automatically ([protocol/mod.rs](crates/bard-core/src/protocol/mod.rs), [client.rs](crates/bard-core/src/client.rs)):
+1. `bard-cli` stores cookies, `last_rotated_at`, and `rotate_interval_secs` in `~/.config/bard-cli/credentials.json` (`0600` permissions) — see [auth/mod.rs](crates/bard-core/src/auth/mod.rs).
+2. On connect (`GeminiClient::connect`), before streaming, and on a background timer inside the TUI (every `identity.hfcr - 60s`, ~9 minutes), `bard-cli` proactively calls `POST https://accounts.google.com/RotateCookies` and persists rotated cookies atomically across all cloned clients (`Arc<RwLock<Credentials>>`).
+3. During session bootstrap (`GET /app`), any `Set-Cookie` headers returned by Google are merged into `credentials.json`.
+4. If `GET /app` still reports `SessionExpired` (for instance, if the user's open browser rotated the session jar while `bard-cli` was closed), `bard-cli` automatically tries `RotateCookies` first and then silently re-imports fresh cookies from the stored browser source (`firefox`, `chrome`, `brave`, `chromium`, or `orca`) before failing.
+5. `bard-cli auth refresh` (or `/refresh` in the TUI) triggers a manual rotation on demand. Environment overrides (`BARD_COOKIE`, or `BARD_1PSID` + `BARD_1PSIDTS`) bypass local file persistence.
 
 ### Browser Cookie Storage Details
 Implemented in [auth/browser.rs](crates/bard-core/src/auth/browser.rs). All SQLite databases (plus `-wal`, `-shm`, `-journal` sidecars) are copied into a temporary directory before opening read-only so running browsers are never locked:
