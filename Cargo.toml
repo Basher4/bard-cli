@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/bard-core",
     "crates/bard-ui",
+    "crates/bard-tui",
     "crates/bard-cli",
 ]
 
@@ -16,13 +17,17 @@ description = "Fast, lightweight Rust CLI for Google Gemini Web"
 anyhow = "1"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
 dirs = "5"
 futures-util = "0.3"
+ratatui = "0.29"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "time", "signal", "fs"] }
 toml = "0.8"
+unicode-segmentation = "1.12"
+unicode-width = "0.2"
 
 [profile.release]
 lto = true

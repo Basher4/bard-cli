@@ -277,10 +277,9 @@ impl ReplFrontend {
             self.last_response = Some(res.text.clone());
 
             if !self.temporary && !self.context.is_empty() {
-                let state = LocalState {
-                    last_context: Some(self.context.clone()),
-                    last_title: self.title.clone(),
-                };
+                let mut state = LocalState::load();
+                state.last_context = Some(self.context.clone());
+                state.last_title = self.title.clone();
                 let _ = state.save();
             }
 

@@ -63,6 +63,14 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
+    /// Force full-screen TUI for interactive sessions
+    #[arg(long, global = true, conflicts_with = "repl")]
+    pub tui: bool,
+
+    /// Force lightweight scrolling REPL for interactive sessions
+    #[arg(long, global = true)]
+    pub repl: bool,
+
     /// Copy the final response to the system clipboard
     #[arg(long)]
     pub copy: bool,
@@ -82,8 +90,25 @@ pub enum Command {
         #[command(subcommand)]
         action: AuthCommand,
     },
-    /// Start an interactive scrolling REPL chat (optionally resuming a conversation)
+    /// Start an interactive chat (uses `ui.frontend`: auto, tui, or repl)
     Chat {
+        /// Optional conversation ID to resume
+        cid: Option<String>,
+        /// Resume the most recent conversation
+        #[arg(short = 'c', long = "continue")]
+        continue_last: bool,
+        /// Activate a Gem by name or ID
+        #[arg(long)]
+        gem: Option<String>,
+        /// Temporary chat (auto-deleted on /new or exit)
+        #[arg(long)]
+        temp: bool,
+        /// Directory to save generated images
+        #[arg(long)]
+        save_images: Option<PathBuf>,
+    },
+    /// Start the full-screen interactive TUI
+    Tui {
         /// Optional conversation ID to resume
         cid: Option<String>,
         /// Resume the most recent conversation
@@ -219,7 +244,7 @@ pub enum MemoriesCommand {
 pub enum ConfigCommand {
     /// Print current configuration
     Show,
-    /// Set a configuration key (model, thinking, show_thoughts, browser, locale, timeout_secs)
+    /// Set a configuration key (model, thinking, show_thoughts, browser, locale, timeout_secs, frontend, theme, icons, mouse, sidebar, ui.thoughts, max_width)
     Set { key: String, value: String },
     /// Print path to config file
     Path,

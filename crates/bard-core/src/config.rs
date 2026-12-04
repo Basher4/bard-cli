@@ -1,5 +1,5 @@
 use crate::error::{BardError, Result};
-use crate::types::{ConversationContext, ThinkingLevel};
+use crate::types::{ConversationContext, ConversationSummary, ThinkingLevel};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -46,6 +46,76 @@ pub struct AppConfig {
     /// Request timeout in seconds for streaming responses.
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
+    /// Interactive UI preferences (TUI / REPL).
+    #[serde(default)]
+    pub ui: UiConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiConfig {
+    /// Interactive frontend: "auto" | "tui" | "repl".
+    #[serde(default = "default_frontend")]
+    pub frontend: String,
+    /// TUI color theme: "ansi" | "gemini" | "mono".
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// TUI icon set: "unicode" | "ascii" | "nerd".
+    #[serde(default = "default_icons")]
+    pub icons: String,
+    /// Enable mouse support in TUI.
+    #[serde(default = "default_mouse")]
+    pub mouse: bool,
+    /// Sidebar visibility: "auto" | "always" | "never".
+    #[serde(default = "default_sidebar")]
+    pub sidebar: String,
+    /// Thinking trace display: "collapsed" | "expanded" | "hidden".
+    #[serde(default = "default_thoughts_mode")]
+    pub thoughts: String,
+    /// Max prose wrap width in TUI transcript.
+    #[serde(default = "default_max_width")]
+    pub max_width: u16,
+}
+
+fn default_frontend() -> String {
+    "auto".to_string()
+}
+
+fn default_theme() -> String {
+    "ansi".to_string()
+}
+
+fn default_icons() -> String {
+    "unicode".to_string()
+}
+
+fn default_mouse() -> bool {
+    true
+}
+
+fn default_sidebar() -> String {
+    "auto".to_string()
+}
+
+fn default_thoughts_mode() -> String {
+    "collapsed".to_string()
+}
+
+fn default_max_width() -> u16 {
+    100
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            frontend: default_frontend(),
+            theme: default_theme(),
+            icons: default_icons(),
+            mouse: default_mouse(),
+            sidebar: default_sidebar(),
+            thoughts: default_thoughts_mode(),
+            max_width: default_max_width(),
+        }
+    }
 }
 
 fn default_show_thoughts() -> bool {
@@ -73,6 +143,7 @@ impl Default for AppConfig {
             browser: default_browser(),
             locale: default_locale(),
             timeout_secs: default_timeout_secs(),
+            ui: UiConfig::default(),
         }
     }
 }
@@ -131,9 +202,66 @@ impl AppConfig {
                     .parse()
                     .map_err(|_| BardError::Config(format!("invalid timeout_secs '{value}'")))?;
             }
+            "frontend" | "ui.frontend" => {
+                let v = value.to_ascii_lowercase();
+                if !matches!(v.as_str(), "auto" | "tui" | "repl") {
+                    return Err(BardError::Config(format!(
+                        "invalid frontend '{value}' (use auto|tui|repl)"
+                    )));
+                }
+                self.ui.frontend = v;
+            }
+            "theme" | "ui.theme" => {
+                let v = value.to_ascii_lowercase();
+                if !matches!(v.as_str(), "ansi" | "gemini" | "mono") {
+                    return Err(BardError::Config(format!(
+                        "invalid theme '{value}' (use ansi|gemini|mono)"
+                    )));
+                }
+                self.ui.theme = v;
+            }
+            "icons" | "ui.icons" => {
+                let v = value.to_ascii_lowercase();
+                if !matches!(v.as_str(), "unicode" | "ascii" | "nerd") {
+                    return Err(BardError::Config(format!(
+                        "invalid icons '{value}' (use unicode|ascii|nerd)"
+                    )));
+                }
+                self.ui.icons = v;
+            }
+            "mouse" | "ui.mouse" => {
+                self.ui.mouse = matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes" | "on"
+                );
+            }
+            "sidebar" | "ui.sidebar" => {
+                let v = value.to_ascii_lowercase();
+                if !matches!(v.as_str(), "auto" | "always" | "never") {
+                    return Err(BardError::Config(format!(
+                        "invalid sidebar '{value}' (use auto|always|never)"
+                    )));
+                }
+                self.ui.sidebar = v;
+            }
+            "ui.thoughts" => {
+                let v = value.to_ascii_lowercase();
+                if !matches!(v.as_str(), "collapsed" | "expanded" | "hidden") {
+                    return Err(BardError::Config(format!(
+                        "invalid ui.thoughts '{value}' (use collapsed|expanded|hidden)"
+                    )));
+                }
+                self.ui.thoughts = v;
+            }
+            "max_width" | "ui.max_width" => {
+                self.ui.max_width = value
+                    .parse::<u16>()
+                    .map_err(|_| BardError::Config(format!("invalid max_width '{value}'")))?
+                    .clamp(40, 240);
+            }
             _ => {
                 return Err(BardError::Config(format!(
-                    "unknown config key '{key}'. Valid keys: model, thinking, show_thoughts, browser, locale, timeout_secs"
+                    "unknown config key '{key}'. Valid keys: model, thinking, show_thoughts, browser, locale, timeout_secs, frontend, theme, icons, mouse, sidebar, ui.thoughts, max_width"
                 )));
             }
         }
@@ -145,6 +273,8 @@ impl AppConfig {
 pub struct LocalState {
     pub last_context: Option<ConversationContext>,
     pub last_title: Option<String>,
+    #[serde(default)]
+    pub cached_conversations: Vec<ConversationSummary>,
 }
 
 impl LocalState {

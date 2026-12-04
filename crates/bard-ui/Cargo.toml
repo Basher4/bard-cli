@@ -9,7 +9,7 @@ anyhow.workspace = true
 bard-core = { path = "../bard-core" }
 base64 = "0.22"
 chrono.workspace = true
-crossterm = "0.28"
+crossterm.workspace = true
 futures-util.workspace = true
 rustyline = "14"
 serde.workspace = true

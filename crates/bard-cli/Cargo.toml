@@ -8,12 +8,18 @@ license.workspace = true
 name = "bard-cli"
 path = "src/main.rs"
 
+[features]
+default = ["tui"]
+tui = ["dep:bard-tui"]
+
 [dependencies]
 anyhow.workspace = true
 bard-core = { path = "../bard-core" }
+bard-tui = { path = "../bard-tui", optional = true }
 bard-ui = { path = "../bard-ui" }
 chrono.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
+crossterm.workspace = true
 futures-util.workspace = true
 tokio.workspace = true
 toml.workspace = true

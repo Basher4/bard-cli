@@ -15,7 +15,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 
 pub async fn dispatch(
-    cli: Cli,
+    mut cli: Cli,
     mut cfg: AppConfig,
     presenter: &mut Box<dyn Presenter>,
 ) -> Result<()> {
@@ -28,7 +28,8 @@ pub async fn dispatch(
         None => cfg.default_thinking,
     };
 
-    match cli.command {
+    let command = cli.command.take();
+    match command {
         Some(Command::Auth { action }) => handle_auth(action, &cfg, presenter).await,
         Some(Command::Config { action }) => handle_config(action, &mut cfg),
         Some(Command::Chat {
@@ -38,17 +39,33 @@ pub async fn dispatch(
             temp,
             save_images,
         }) => {
-            let output_mode = if cli.json {
-                OutputMode::Json
-            } else if cli.raw {
-                OutputMode::Plain
-            } else {
-                OutputMode::Auto
-            };
-            let repl_presenter = build_presenter(output_mode, presenter.show_thoughts());
-            start_repl(
+            start_interactive(
+                &cli,
                 &cfg,
-                repl_presenter,
+                presenter.show_thoughts(),
+                false,
+                model_override,
+                thinking_override,
+                cid,
+                continue_last,
+                gem,
+                temp,
+                save_images,
+            )
+            .await
+        }
+        Some(Command::Tui {
+            cid,
+            continue_last,
+            gem,
+            temp,
+            save_images,
+        }) => {
+            start_interactive(
+                &cli,
+                &cfg,
+                presenter.show_thoughts(),
+                true,
                 model_override,
                 thinking_override,
                 cid,
@@ -203,24 +220,18 @@ pub async fn dispatch(
                     .await
                 }
                 None => {
-                    let output_mode = if cli.json {
-                        OutputMode::Json
-                    } else if cli.raw {
-                        OutputMode::Plain
-                    } else {
-                        OutputMode::Auto
-                    };
-                    let repl_presenter = build_presenter(output_mode, presenter.show_thoughts());
-                    start_repl(
+                    start_interactive(
+                        &cli,
                         &cfg,
-                        repl_presenter,
+                        presenter.show_thoughts(),
+                        false,
                         model_override,
                         thinking_override,
-                        cli.conversation_id,
+                        cli.conversation_id.clone(),
                         cli.continue_last,
-                        cli.gem,
+                        cli.gem.clone(),
                         cli.temp,
-                        cli.save_images,
+                        cli.save_images.clone(),
                     )
                     .await
                 }
@@ -388,10 +399,9 @@ async fn run_one_shot(
                 let _ = client.delete_conversation(&res.context.cid).await;
             }
         } else if !res.context.is_empty() {
-            let state = LocalState {
-                last_context: Some(res.context.clone()),
-                last_title: res.title.clone(),
-            };
+            let mut state = LocalState::load();
+            state.last_context = Some(res.context.clone());
+            state.last_title = res.title.clone();
             let _ = state.save();
         }
 
@@ -417,6 +427,203 @@ async fn run_one_shot(
     }
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_interactive(
+    cli: &Cli,
+    cfg: &AppConfig,
+    show_thoughts: bool,
+    force_tui: bool,
+    model_query: Option<String>,
+    thinking: Option<ThinkingLevel>,
+    cid: Option<String>,
+    continue_last: bool,
+    gem: Option<String>,
+    temporary: bool,
+    save_images_dir: Option<PathBuf>,
+) -> Result<()> {
+    let use_tui = should_use_tui(cli, cfg, force_tui)?;
+
+    if use_tui {
+        return start_tui(
+            cli,
+            cfg,
+            model_query,
+            thinking,
+            cid,
+            continue_last,
+            gem,
+            temporary,
+            save_images_dir,
+        )
+        .await;
+    }
+
+    let output_mode = if cli.json {
+        OutputMode::Json
+    } else if cli.raw {
+        OutputMode::Plain
+    } else {
+        OutputMode::Auto
+    };
+    let repl_presenter = build_presenter(output_mode, show_thoughts);
+    start_repl(
+        cfg,
+        repl_presenter,
+        model_query,
+        thinking,
+        cid,
+        continue_last,
+        gem,
+        temporary,
+        save_images_dir,
+    )
+    .await
+}
+
+fn should_use_tui(cli: &Cli, cfg: &AppConfig, force_tui: bool) -> Result<bool> {
+    if cli.repl {
+        return Ok(false);
+    }
+    if cli.json || cli.raw {
+        return Ok(false);
+    }
+
+    let env_pref = std::env::var("BARD_FRONTEND").ok();
+    let mode = if force_tui || cli.tui {
+        "tui"
+    } else if let Some(ref e) = env_pref {
+        e.as_str()
+    } else {
+        cfg.ui.frontend.as_str()
+    };
+
+    let wants_tui = match mode.trim().to_ascii_lowercase().as_str() {
+        "tui" => true,
+        "repl" => false,
+        _ => is_tui_capable_terminal(),
+    };
+
+    if wants_tui && !cfg!(feature = "tui") {
+        if force_tui || cli.tui {
+            bail!("this build of bard-cli was compiled without the `tui` feature");
+        }
+        return Ok(false);
+    }
+
+    if (force_tui || cli.tui) && (!io::stdin().is_terminal() || !io::stdout().is_terminal()) {
+        bail!("TUI requires an interactive TTY (use `--repl` or pass a prompt for non-TTY use)");
+    }
+
+    Ok(wants_tui)
+}
+
+fn is_tui_capable_terminal() -> bool {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return false;
+    }
+    if std::env::var("TERM")
+        .map(|t| t.eq_ignore_ascii_case("dumb"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    match crossterm::terminal::size() {
+        Ok((cols, rows)) => cols >= 50 && rows >= 12,
+        Err(_) => false,
+    }
+}
+
+#[cfg(feature = "tui")]
+#[allow(clippy::too_many_arguments)]
+async fn start_tui(
+    cli: &Cli,
+    cfg: &AppConfig,
+    model_query: Option<String>,
+    thinking: Option<ThinkingLevel>,
+    cid: Option<String>,
+    continue_last: bool,
+    gem: Option<String>,
+    temporary: bool,
+    save_images_dir: Option<PathBuf>,
+) -> Result<()> {
+    let client = connect_client(cfg).await?;
+
+    let (initial_context, initial_title) = if let Some(ref cid) = cid {
+        (
+            ConversationContext {
+                cid: cid.clone(),
+                ..Default::default()
+            },
+            None,
+        )
+    } else if continue_last {
+        let state = LocalState::load();
+        (
+            state.last_context.unwrap_or_default(),
+            state.last_title,
+        )
+    } else {
+        (ConversationContext::default(), None)
+    };
+
+    let initial_gem = match gem.as_deref() {
+        Some(q) => {
+            let g = client.resolve_gem(q).await?;
+            Some((g.id, g.name))
+        }
+        None => None,
+    };
+
+    let show_thoughts_override = if cli.show_thoughts {
+        Some(true)
+    } else if cli.no_thoughts {
+        Some(false)
+    } else {
+        None
+    };
+
+    let summary = bard_tui::run_tui(
+        client,
+        cfg.clone(),
+        bard_tui::TuiOptions {
+            initial_model: model_query,
+            initial_thinking: thinking,
+            initial_context,
+            initial_title,
+            initial_gem,
+            temporary,
+            save_images_dir,
+            show_thoughts_override,
+        },
+    )
+    .await?;
+
+    if summary.temporary_deleted {
+        println!("Temporary chat deleted.");
+    } else if let Some(cid) = summary.conversation_id {
+        let label = summary.title.as_deref().unwrap_or(&cid);
+        println!("✦ Saved \"{label}\" · resume: bard-cli chat {cid}");
+    }
+
+    Ok(())
+}
+
+#[cfg(not(feature = "tui"))]
+#[allow(clippy::too_many_arguments)]
+async fn start_tui(
+    _cli: &Cli,
+    _cfg: &AppConfig,
+    _model_query: Option<String>,
+    _thinking: Option<ThinkingLevel>,
+    _cid: Option<String>,
+    _continue_last: bool,
+    _gem: Option<String>,
+    _temporary: bool,
+    _save_images_dir: Option<PathBuf>,
+) -> Result<()> {
+    bail!("this build of bard-cli was compiled without the `tui` feature")
 }
 
 #[allow(clippy::too_many_arguments)]
